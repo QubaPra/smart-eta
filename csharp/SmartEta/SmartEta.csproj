@@ -14,9 +14,18 @@
     <!-- NuGet Package Metadata -->
     <PackageId>SmartEta</PackageId>
     <Version>0.1.0</Version>
-    <Description>Zero-dependency, scientifically benchmarked ETA and speed estimator for progress bars, downloads, and Unity/Godot/.NET apps</Description>
+    <Authors>QubaPra</Authors>
+    <Description>Zero-dependency, empirically tuned ETA and speed estimator for progress bars, downloads, and Unity/Godot/.NET apps</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/QubaPra/smart-eta</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/QubaPra/smart-eta</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
     <PackageTags>eta;progress-bar;download;time-estimation;unity;dotnet;zero-dependency</PackageTags>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
 
 </Project>

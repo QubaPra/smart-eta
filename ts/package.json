@@ -1,8 +1,18 @@
 {
   "name": "smart-eta",
   "version": "0.1.0",
-  "description": "Zero-dependency, scientifically benchmarked ETA and speed estimator for progress bars and downloads",
+  "description": "Zero-dependency, empirically tuned ETA and speed estimator for progress bars and downloads",
+  "author": "QubaPra",
   "license": "MIT",
+  "homepage": "https://github.com/QubaPra/smart-eta#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/QubaPra/smart-eta.git",
+    "directory": "ts"
+  },
+  "bugs": {
+    "url": "https://github.com/QubaPra/smart-eta/issues"
+  },
   "type": "module",
   "sideEffects": false,
   "main": "./dist/cjs/index.js",
@@ -38,7 +48,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node --test tests/smart_eta.test.ts",
+    "test": "node --experimental-strip-types --test tests/smart_eta.test.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && node -e \"require('fs').writeFileSync('dist/cjs/package.json', JSON.stringify({type:'commonjs'}) + '\\n')\"",
     "prepublishOnly": "npm run build && npm test"

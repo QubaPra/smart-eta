@@ -1,8 +1,9 @@
 [project]
 name = "smart-eta"
 version = "0.1.0"
-description = "Zero-dependency, scientifically benchmarked ETA and speed estimator for progress bars and downloads"
-readme = "../README.md"
+description = "Zero-dependency, empirically tuned ETA and speed estimator for progress bars and downloads"
+readme = "README.md"
+authors = [{ name = "QubaPra" }]
 requires-python = ">=3.8"
 license = { text = "MIT" }
 keywords = ["eta", "progress-bar", "download-speed", "remaining-time", "tqdm", "time-estimation"]
@@ -22,6 +23,11 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/QubaPra/smart-eta"
+Repository = "https://github.com/QubaPra/smart-eta"
+Issues = "https://github.com/QubaPra/smart-eta/issues"
 
 [build-system]
 requires = ["hatchling"]
