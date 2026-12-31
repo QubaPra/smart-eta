@@ -131,7 +131,7 @@ static void test_parity_spec_vectors(void) {
     }
 
     free(buf);
-    ASSERT(case_count == 5 && step_count > 30, "parsed all 5 spec cases");
+    ASSERT(case_count == 6 && step_count > 50, "parsed all 6 spec cases");
     printf("  [PASS] c99_exact_1_to_1_parity (%d cases, %d steps)\n", case_count, step_count);
     g_passed++;
 }

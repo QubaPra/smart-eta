@@ -2,14 +2,15 @@
  * Standalone, zero-dependency intelligent progress & ETA estimator (SmartETA).
  *
  * Works in Browser, Node.js, Deno, Bun, and Edge Workers. O(1) memory, zero
- * external dependencies, and mathematically identical (1:1 parity) to the Python
- * implementation verified by ``spec/test_vectors.json``.
+ * external dependencies, and mathematically identical (1:1 parity) to the Python,
+ * Rust, C#, Go, C/C++, Java, and Kotlin implementations verified by `spec/test_vectors.json`.
  */
 
 const EPS = 1e-9;
+const MAX_FORMATTABLE_SECS = 9_007_199_254_740_992.0; // 2^53
 const BYTE_SUFFIXES = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"] as const;
 
-// Empirically tuned constants (identical to Python SmartETA v0.1.0)
+// Empirically tuned constants (exact 1:1 parity across all 8 language ports)
 const TAU_FAST = 0.8093;
 const TAU_MID = 21.8106;
 const TAU_SLOW = 45.0;
@@ -39,13 +40,17 @@ function nowSeconds(): number {
 
 /**
  * Format a remaining-time duration (seconds) into a human-readable string
- * (exact 1:1 parity with Python's `SmartETA.format_eta()`).
+ * (exact 1:1 parity across all language ports).
  */
 export function formatEta(seconds: number | null): string {
   if (seconds === null || !Number.isFinite(seconds)) {
     return "--:--";
   }
-  const sec = Math.floor(Math.max(seconds, 0.0) + 0.5);
+  const clamped = seconds <= 0.0 ? 0.0 : seconds;
+  if (clamped >= MAX_FORMATTABLE_SECS) {
+    return "--:--";
+  }
+  const sec = Math.floor(clamped + 0.5);
   if (sec < 60) {
     return `${sec}s`;
   }
@@ -66,11 +71,12 @@ export function formatEta(seconds: number | null): string {
 
 /** Format a throughput speed (e.g. `42.5 MB/s` for bytes or `120.0 items/s`). */
 export function formatSpeed(speed: number | null, unit = "B"): string {
+  const u = unit || "B";
   if (speed === null || !Number.isFinite(speed)) {
-    return `-- ${unit}/s`;
+    return `-- ${u}/s`;
   }
-  let v = Math.max(speed, 0.0);
-  if (unit === "B") {
+  let v = speed <= 0.0 ? 0.0 : speed;
+  if (u === "B") {
     for (const suffix of BYTE_SUFFIXES) {
       if (v < 1024.0 || suffix === "TB/s") {
         return `${v.toFixed(1)} ${suffix}`;
@@ -78,7 +84,7 @@ export function formatSpeed(speed: number | null, unit = "B"): string {
       v /= 1024.0;
     }
   }
-  return `${v.toFixed(1)} ${unit}/s`;
+  return `${v.toFixed(1)} ${u}/s`;
 }
 
 /** Configuration options for {@link SmartETA}. */
@@ -97,12 +103,17 @@ export interface SmartETAOptions {
    * `0.0` (default) recalculates on every call.
    */
   minUpdateInterval?: number;
+  /**
+   * Optional starting completed work offset (e.g. resuming a download at 6 GB).
+   * Must be finite and >= 0. Defaults to `0.0`.
+   */
+  initial?: number;
 }
 
 /** Immutable snapshot of current progress and ETA estimates. */
 export interface ETASnapshot {
   readonly completed: number;
-  readonly total: number;
+  readonly total: number | null;
   readonly remaining: number;
   readonly progress: number;
   readonly elapsedSeconds: number;
@@ -110,24 +121,19 @@ export interface ETASnapshot {
   readonly speed: number | null;
   readonly isStalled: boolean;
   readonly isFinished: boolean;
+  readonly isPaused: boolean;
   readonly etaFormatted: string;
 }
 
 /**
  * Intelligent, unit-agnostic ETA and speed estimator for progress bars & downloads.
- *
- * @example
- * ```ts
- * const eta = new SmartETA(5_000_000_000);
- * const remaining = eta.update(50_000_000);
- * console.log(`${(eta.progress * 100).toFixed(1)}% | ETA: ${eta.formatEta()}`);
- * ```
  */
 export class SmartETA {
   public readonly smoothness: number;
   public readonly minUpdateInterval: number;
 
-  private _total = 0.0;
+  private _total: number | null = 0.0;
+  private _initial = 0.0;
   private _completed = 0.0;
   private _elapsed = 0.0;
   private _estimatedSpeed: number | null = null;
@@ -138,6 +144,8 @@ export class SmartETA {
   private _prevC = 0.0;
   private _lastT = 0.0;
   private _baseEta: number | null = null;
+  private _pausedAt: number | null = null;
+  private _pausedTotal = 0.0;
 
   private _numF = 0.0;
   private _denF = 0.0;
@@ -166,14 +174,23 @@ export class SmartETA {
   private _isStalled = false;
   private _smoothTEnd: number | null = null;
 
-  constructor(total: number, options?: SmartETAOptions) {
-    if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
-      throw new TypeError("options must be an object");
-    }
-    const opts = options ?? {};
-    const sm = opts.smoothness ?? 0.0;
-    const mui = opts.minUpdateInterval ?? 0.0;
+  private _lastActiveT = 0.0;
+  private _burstCount = 0.0;
+  private _burstIntervalEma = 0.0;
+  private _burstIntervalVar = 0.0;
 
+  private _lowFlowDur = 0.0;
+  private _lowFlowC0 = 0.0;
+  private _lowFlowT0 = 0.0;
+  private _lowFlowVEma = 0.0;
+  private _lowFlowVVar = 0.0;
+
+  constructor(total: number | null, options: SmartETAOptions = {}) {
+    if (typeof options !== "object" || options === null || Array.isArray(options)) {
+      throw new TypeError("options must be a plain object");
+    }
+    const sm = options.smoothness ?? 0.0;
+    const mui = options.minUpdateInterval ?? 0.0;
     if (!Number.isFinite(sm)) {
       throw new RangeError("smoothness must be finite");
     }
@@ -181,29 +198,45 @@ export class SmartETA {
       throw new RangeError("minUpdateInterval must be finite and >= 0");
     }
 
-    this.smoothness = Math.min(Math.max(sm, 0.0), 1.0);
-    this.minUpdateInterval = mui;
-    this.reset(total, opts.startTime);
+    this.smoothness = sm <= 0.0 ? 0.0 : sm >= 1.0 ? 1.0 : sm;
+    this.minUpdateInterval = mui === 0.0 ? 0.0 : mui;
+    this.reset(total, options.startTime, options.initial ?? 0.0);
   }
 
-  /** Initialize or reset estimator state for a new task (preserves smoothness & interval). */
-  public reset(total?: number, startTime?: number): void {
-    const tot = total === undefined ? this._total : total;
-    if (!Number.isFinite(tot) || tot < 0.0) {
-      throw new RangeError("total must be finite and >= 0");
+  /** Atomically reset all internal state for a new transfer/task. */
+  public reset(total?: number | null, startTime?: number, initial = 0.0): void {
+    const rawTotal = total === undefined ? this._total : total;
+    let tot: number | null = null;
+    if (rawTotal !== null) {
+      if (!Number.isFinite(rawTotal) || rawTotal < 0.0) {
+        throw new RangeError("total must be finite and >= 0");
+      }
+      tot = rawTotal === 0.0 ? 0.0 : rawTotal;
     }
 
-    const t0 = startTime === undefined ? nowSeconds() : startTime;
-    if (!Number.isFinite(t0)) {
+    if (!Number.isFinite(initial) || initial < 0.0) {
+      throw new RangeError("initial must be finite and >= 0");
+    }
+    const initC = initial === 0.0 ? 0.0 : initial;
+
+    const rawT0 = startTime === undefined ? nowSeconds() : startTime;
+    if (!Number.isFinite(rawT0)) {
       throw new RangeError("startTime must be finite");
     }
+    const t0 = rawT0 === 0.0 ? 0.0 : rawT0;
+
+    const finishedOnStart = tot !== null && (tot <= 0.0 || initC >= tot);
+    const initEta = finishedOnStart ? 0.0 : null;
 
     this._total = tot;
+    this._initial = initC;
     this._startTime = t0;
     this._prevT = t0;
-    this._prevC = 0.0;
+    this._prevC = initC;
     this._lastT = t0;
-    this._baseEta = tot === 0.0 ? 0.0 : null;
+    this._baseEta = initEta;
+    this._pausedAt = null;
+    this._pausedTotal = 0.0;
 
     this._numF = 0.0;
     this._denF = 0.0;
@@ -230,16 +263,104 @@ export class SmartETA {
     this._stallEmaNum = 0.0;
     this._stallEmaDen = 0.0;
     this._isStalled = false;
-    this._smoothTEnd = null;
+    this._smoothTEnd = finishedOnStart ? t0 : null;
 
-    this._completed = 0.0;
+    this._lastActiveT = t0;
+    this._burstCount = 0.0;
+    this._burstIntervalEma = 0.0;
+    this._burstIntervalVar = 0.0;
+
+    this._lowFlowDur = 0.0;
+    this._lowFlowC0 = initC;
+    this._lowFlowT0 = t0;
+    this._lowFlowVEma = 0.0;
+    this._lowFlowVVar = 0.0;
+
+    this._completed = initC;
     this._elapsed = 0.0;
     this._estimatedSpeed = null;
-    this._etaSeconds = tot === 0.0 ? 0.0 : null;
+    this._etaSeconds = initEta;
   }
 
-  public get total(): number {
+  /** Dynamically update total work units mid-run without resetting learned speed. */
+  public setTotal(total: number | null): number | null {
+    if (total === null) {
+      this._total = null;
+      this._baseEta = null;
+      this._smoothTEnd = null;
+      this._etaSeconds = null;
+      return null;
+    }
+    if (!Number.isFinite(total) || total < 0.0) {
+      throw new RangeError("total must be finite and >= 0");
+    }
+    const tot = total === 0.0 ? 0.0 : total;
+    this._total = tot;
+
+    if (tot <= 0.0 || this._completed >= tot) {
+      this._isStalled = false;
+      this._baseEta = 0.0;
+      this._smoothTEnd = this._lastT;
+      this._etaSeconds = 0.0;
+      return 0.0;
+    }
+
+    if (this._estimatedSpeed !== null && this._estimatedSpeed > EPS) {
+      const eta = (tot - this._completed) / this._estimatedSpeed;
+      if (Number.isFinite(eta)) {
+        this._baseEta = eta;
+        this._smoothTEnd = this._lastT + eta;
+        this._etaSeconds = eta;
+        return eta;
+      }
+    }
+    return this._etaSeconds;
+  }
+
+  /** Pause elapsed time and speed tracking (e.g. user pause, sleep, validation). */
+  public pause(timestamp?: number): void {
+    if (this._pausedAt !== null) return;
+    const t = timestamp === undefined ? nowSeconds() : timestamp;
+    if (!Number.isFinite(t)) return;
+    this._pausedAt = t >= this._lastT ? t : this._lastT;
+  }
+
+  /** Resume tracking after `pause()`, excluding paused duration from EMAs and elapsed. */
+  public resume(timestamp?: number): void {
+    if (this._pausedAt === null) return;
+    const t = timestamp === undefined ? nowSeconds() : timestamp;
+    if (!Number.isFinite(t)) return;
+    const pauseDur = Math.max(t - this._pausedAt, 0.0);
+    this._pausedTotal += pauseDur;
+    this._prevT += pauseDur;
+    this._lastT += pauseDur;
+    this._lastActiveT += pauseDur;
+    this._lowFlowT0 += pauseDur;
+    if (this._smoothTEnd !== null) {
+      this._smoothTEnd += pauseDur;
+    }
+    this._pausedAt = null;
+  }
+
+  /** Side-effect-free ETA countdown for high-frequency UI rendering (e.g. 60 Hz). */
+  public predict(timestamp?: number): number | null {
+    if (this.isFinished) return 0.0;
+    if (this._etaSeconds === null) return null;
+    if (this._pausedAt !== null) return this._etaSeconds;
+    const t = timestamp === undefined ? nowSeconds() : timestamp;
+    if (!Number.isFinite(t)) return this._etaSeconds;
+    const dtSince = t - this._lastT;
+    if (dtSince <= 0.0) return this._etaSeconds;
+    const out = this._etaSeconds - dtSince;
+    return out > 0.0 ? out : 0.0;
+  }
+
+  public get total(): number | null {
     return this._total;
+  }
+
+  public get initial(): number {
+    return this._initial;
   }
 
   public get completed(): number {
@@ -250,87 +371,80 @@ export class SmartETA {
     return this._elapsed;
   }
 
-  public get etaSeconds(): number | null {
-    return this._etaSeconds;
-  }
-
   public get estimatedSpeed(): number | null {
     return this._estimatedSpeed;
   }
 
-  /** Remaining work units (>= 0.0). */
+  public get etaSeconds(): number | null {
+    return this._etaSeconds;
+  }
+
   public get remaining(): number {
-    return Math.max(this._total - this._completed, 0.0);
+    if (this._total === null) return 0.0;
+    const rem = this._total - this._completed;
+    return rem > 0.0 ? rem : 0.0;
   }
 
-  /** Completion fraction in `[0.0, 1.0]`. */
   public get progress(): number {
-    if (this._total <= 0.0) {
-      return 1.0;
-    }
-    return Math.min(Math.max(this._completed / this._total, 0.0), 1.0);
+    if (this._total === null) return 0.0;
+    if (this._total <= 0.0) return 1.0;
+    const p = this._completed / this._total;
+    return p <= 0.0 ? 0.0 : p >= 1.0 ? 1.0 : p;
   }
 
-  /** Whether the transfer/task is currently stalled (near-zero throughput). */
   public get isStalled(): boolean {
     return this._isStalled;
   }
 
-  /** Whether completed work has reached total work. */
   public get isFinished(): boolean {
-    return this._total <= 0.0 || this._completed >= this._total;
+    return this._total !== null && (this._total <= 0.0 || this._completed >= this._total);
   }
 
-  public toString(): string {
-    return `SmartETA(completed=${this._completed.toFixed(1)}, total=${this._total.toFixed(1)}, progress=${(this.progress * 100.0).toFixed(1)}%, eta=${this.formatEta()})`;
+  public get isPaused(): boolean {
+    return this._pausedAt !== null;
   }
 
-  /** Clean JSON serialization (returns {@link ETASnapshot} instead of internal fields). */
-  public toJSON(): ETASnapshot {
-    return this.snapshot();
-  }
-
-  /** Increment completed units by `delta` and return estimated remaining seconds. */
-  public advance(delta: number, timestamp?: number): number | null {
-    if (!Number.isFinite(delta)) {
-      return this._etaSeconds;
-    }
-    return this.update(this._completed + Math.max(delta, 0.0), timestamp);
-  }
-
-  private _applyDisplaySmoothing(rawEta: number, timestamp: number, dt: number): number {
+  private _applyDisplaySmoothing(rawEta: number, t: number, dt: number): number {
     if (this.smoothness <= 0.0) {
       return rawEta;
     }
-    const tEndRaw = timestamp + rawEta;
+    const tEndRaw = t + rawEta;
     if (this._smoothTEnd === null) {
-      this._smoothTEnd = Math.max(tEndRaw, timestamp);
+      this._smoothTEnd = tEndRaw > t ? tEndRaw : t;
       return rawEta;
     }
     const tauDisp = 0.5 + 11.5 * (this.smoothness * this.smoothness);
     const alpha = 1.0 - Math.exp(-dt / tauDisp);
-    this._smoothTEnd = Math.max((1.0 - alpha) * this._smoothTEnd + alpha * tEndRaw, timestamp);
-    return this._smoothTEnd - timestamp;
+    const blended = (1.0 - alpha) * this._smoothTEnd + alpha * tEndRaw;
+    const nextEnd = blended > t ? blended : t;
+    this._smoothTEnd = nextEnd;
+    return nextEnd - t;
   }
 
   /**
-   * Update with latest cumulative completed units and return estimated remaining seconds.
-   * Non-finite inputs (`NaN` / `Infinity`) are safely ignored without poisoning state.
+   * Update with cumulative `completed` units and return estimated remaining seconds.
+   * Non-finite inputs (`NaN` / `Infinity`) are safely ignored without corrupting state.
    */
   public update(completed: number, timestamp?: number): number | null {
-    const t = timestamp === undefined ? nowSeconds() : timestamp;
-    if (!Number.isFinite(t) || !Number.isFinite(completed)) {
+    if (this._pausedAt !== null) {
       return this._etaSeconds;
     }
 
-    const c = Math.max(completed, this._completed);
+    const t = timestamp === undefined ? nowSeconds() : timestamp;
+    if (!Number.isFinite(completed) || !Number.isFinite(t)) {
+      return this._etaSeconds;
+    }
+
+    const cRaw = completed > this._completed ? completed : this._completed;
+    const c = cRaw === 0.0 ? 0.0 : cRaw;
     this._completed = c;
 
-    if (this._total <= 0.0 || c >= this._total) {
-      this._lastT = Math.max(t, this._lastT);
-      this._prevT = Math.max(t, this._prevT);
+    if (this._total !== null && (this._total <= 0.0 || c >= this._total)) {
+      if (t > this._lastT) this._lastT = t;
+      if (t > this._prevT) this._prevT = t;
       this._prevC = c;
-      this._elapsed = Math.max(this._lastT - this._startTime, 0.0);
+      const el = this._lastT - this._startTime - this._pausedTotal;
+      this._elapsed = el > 0.0 ? el : 0.0;
       this._isStalled = false;
       this._smoothTEnd = this._lastT;
       this._baseEta = 0.0;
@@ -349,26 +463,28 @@ export class SmartETA {
 
     if (this.minUpdateInterval > 0.0 && dt < this.minUpdateInterval && this._baseEta !== null) {
       this._lastT = t;
-      this._elapsed = Math.max(t - this._startTime, 0.0);
-      this._etaSeconds = Math.max(this._baseEta - dt, 0.0);
-      return this._etaSeconds;
+      const el = t - this._startTime - this._pausedTotal;
+      this._elapsed = el > 0.0 ? el : 0.0;
+      const fastEta = Math.max(this._baseEta - dt, 0.0);
+      this._etaSeconds = fastEta;
+      return fastEta;
     }
 
     const dc = c - this._prevC;
     this._lastT = t;
     this._prevT = t;
     this._prevC = c;
-    this._elapsed = t - this._startTime;
-    const remaining = Math.max(this._total - c, 0.0);
+    const el = t - this._startTime - this._pausedTotal;
+    this._elapsed = el > 0.0 ? el : 0.0;
 
     if (this._elapsed <= 0.0) {
       return this._etaSeconds;
     }
 
+    const workDone = Math.max(c - this._initial, 0.0);
     const vInst = dc / dt;
-    const vCum = c > 0.0 ? c / this._elapsed : 0.0;
+    const vCum = workDone > 0.0 ? workDone / this._elapsed : 0.0;
 
-    // Bias-corrected continuous-time multi-scale EMAs
     const df = Math.exp(-dt / TAU_FAST);
     const dm = Math.exp(-dt / TAU_MID);
     const ds = Math.exp(-dt / TAU_SLOW);
@@ -384,9 +500,34 @@ export class SmartETA {
     const vmRaw = this._denM > EPS ? this._numM / this._denM : 0.0;
     const vsRaw = this._denS > EPS ? this._numS / this._denS : 0.0;
 
-    // Detect temporary stall / disconnect
     const vRef = this._vActive > EPS ? this._vActive : Math.max(vCum, vmRaw, EPS);
-    const stalled = dc <= 0.0 || vInst < 0.05 * vRef;
+    let rawStalled = dc <= 0.0 || vInst < 0.05 * vRef;
+
+    if (rawStalled && dc > 0.0) {
+      if (this._lowFlowDur === 0.0) {
+        this._lowFlowC0 = c - dc;
+        this._lowFlowT0 = t - dt;
+        this._lowFlowVEma = vInst;
+        this._lowFlowVVar = 0.0;
+      } else {
+        const dvLf = Math.log(Math.max(vInst, EPS) / Math.max(this._lowFlowVEma, EPS));
+        this._lowFlowVEma = 0.7 * this._lowFlowVEma + 0.3 * vInst;
+        this._lowFlowVVar = 0.7 * this._lowFlowVVar + 0.3 * Math.min(dvLf * dvLf, 4.0);
+      }
+      this._lowFlowDur += dt;
+      if (this._lowFlowDur >= 5.0 && Math.sqrt(Math.max(this._lowFlowVVar, 0.0)) <= 0.28) {
+        rawStalled = false;
+        const vTier = Math.max((c - this._lowFlowC0) / Math.max(t - this._lowFlowT0, dt), vInst);
+        this._vActive = vTier;
+        this._actDen = Math.min(this._actDen, this._lowFlowDur);
+        this._actNum = vTier * this._actDen;
+        this._lowFlowDur = 0.0;
+      }
+    } else {
+      this._lowFlowDur = 0.0;
+    }
+
+    const stalled = rawStalled;
     this._isStalled = stalled;
 
     const dsEma = Math.exp(-dt / 50.0);
@@ -396,19 +537,42 @@ export class SmartETA {
     if (stalled) {
       this._stallDur += dt;
     } else {
+      const gap = t - this._lastActiveT;
+      if (this._stallDur > 0.0 && gap > dt * 1.5) {
+        this._burstCount += 1.0;
+        if (this._burstCount === 1.0) {
+          this._burstIntervalEma = gap;
+          this._burstIntervalVar = 0.0;
+        } else {
+          const diffG = gap - this._burstIntervalEma;
+          this._burstIntervalEma = 0.7 * this._burstIntervalEma + 0.3 * gap;
+          this._burstIntervalVar = 0.7 * this._burstIntervalVar + 0.3 * (diffG * diffG);
+        }
+      } else if (this._stallDur === 0.0) {
+        this._burstCount = Math.max(0.0, this._burstCount - 0.5);
+      }
+
+      const cvGap = Math.sqrt(Math.max(this._burstIntervalVar, 0.0)) / Math.max(this._burstIntervalEma, EPS);
+      const chunkedConfirmed = this._burstCount >= 3.0 && cvGap < 0.65;
+
+      const effDtAct = chunkedConfirmed && this._stallDur > 0.0 ? gap : dt;
+      this._lastActiveT = t;
       this._stallDur = 0.0;
-      const da = Math.exp(-dt / 25.0);
+
+      const da = Math.exp(-effDtAct / 25.0);
       this._actNum = da * this._actNum + dc;
-      this._actDen = da * this._actDen + dt;
+      this._actDen = da * this._actDen + effDtAct;
       this._vActive = this._actNum / this._actDen;
 
       if (vInst > EPS && vsRaw > EPS && vCum > EPS) {
-        const dev = Math.log(vInst / vsRaw);
+        const vObs = chunkedConfirmed ? dc / effDtAct : vInst;
+        const vObsSafe = vObs > EPS ? vObs : EPS;
+        const dev = Math.log(vObsSafe / vsRaw);
         const cDec = Math.exp(-dt / 60.0);
         const aV = 1.0 - cDec;
         this._volVar = cDec * this._volVar + aV * Math.min(dev * dev, 4.0);
 
-        const xInst = Math.log(vInst);
+        const xInst = Math.log(vObsSafe);
         if (this._xPrev === null) {
           this._muLog = xInst;
           this._xPrev = xInst;
@@ -422,11 +586,17 @@ export class SmartETA {
           this._nAct += 1.0;
         }
 
-        const diffCum = Math.max(Math.min(Math.log(vInst / vCum), 2.0), -2.0);
+        const diffCum = Math.max(Math.min(Math.log(vObsSafe / vCum), 2.0), -2.0);
         this._cusumPos = Math.max(0.0, cDec * this._cusumPos + (diffCum - 0.15) * dt);
         this._cusumNeg = Math.max(0.0, cDec * this._cusumNeg + (-diffCum - 0.15) * dt);
       }
     }
+
+    const cvGap = Math.sqrt(Math.max(this._burstIntervalVar, 0.0)) / Math.max(this._burstIntervalEma, EPS);
+    const isChunkedMode =
+      this._burstCount >= 3.0 &&
+      cvGap < 0.65 &&
+      this._stallDur <= 1.5 * Math.max(this._burstIntervalEma, 2.0);
 
     if (vCum <= EPS) {
       this._smoothTEnd = null;
@@ -436,24 +606,30 @@ export class SmartETA {
     }
 
     const floorV = vCum * 0.03;
-    const vFast = Math.max(vfRaw, floorV);
-    const vMid = Math.max(vmRaw, floorV);
-    const vSlow = Math.max(vsRaw, floorV);
+    const vFast = vfRaw > floorV ? vfRaw : floorV;
+    const vMid = vmRaw > floorV ? vmRaw : floorV;
+    const vSlow = vsRaw > floorV ? vsRaw : floorV;
 
-    // Online lag-1 autocorrelation persistence
     const shrink = this._nAct / (this._nAct + 12.0);
     const acf1 = Math.max(Math.min(this._cov1 / Math.max(this._var1, 0.02), 0.95), 0.0);
     const acfEff = (1.0 - shrink) * 0.55 + shrink * acf1;
-    const acfTrust = Math.max(0.2, Math.min(1.0, (0.35 + ACF_GAIN * acfEff) / (0.35 + ACF_GAIN * 0.65)));
+    const acfTrust = Math.max(Math.min((0.35 + ACF_GAIN * acfEff) / (0.35 + ACF_GAIN * 0.65), 1.0), 0.2);
 
-    // Remaining horizon gate
+    if (this._total === null) {
+      this._estimatedSpeed = isChunkedMode ? Math.max(0.5 * vCum + 0.3 * vSlow + 0.2 * vMid, floorV) : vMid;
+      this._baseEta = null;
+      this._smoothTEnd = null;
+      this._etaSeconds = null;
+      return null;
+    }
+
+    const remaining = Math.max(this._total - c, 0.0);
     const etaRough = remaining / Math.max(vMid, vCum * 0.25);
     const hShort = 1.0 / (1.0 + Math.pow(etaRough / HORIZON_SCALE, HORIZON_POWER));
 
     const vol = Math.sqrt(Math.max(this._volVar, 1e-4));
     const volTrust = 1.0 / (1.0 + VOL_DAMPING * vol);
 
-    // Asymmetric regime-shift detector
     const logMidCum = Math.log(vMid / vCum);
     const zSigned = logMidCum / (vol + 0.08);
     const normT = Math.max(this._elapsed * 0.15 + 4.0, 1.0);
@@ -470,14 +646,13 @@ export class SmartETA {
     const xReg = Math.max(Math.min((regScore - regThresh) * REGIME_SLOPE, 12.0), -12.0);
     const rShift = 1.0 / (1.0 + Math.exp(-xReg));
 
-    // Physics-bounded early slow-start ramp gate
     const earlyDecay = Math.exp(-this._elapsed / RAMP_TAU);
     const rampRatio = Math.max(0.0, Math.log(vFast / vCum));
     const rampGate = 1.0 - Math.exp(-RAMP_GAIN * earlyDecay * rampRatio);
 
     const wFast =
       W_FAST_MAX *
-        (0.2 + 0.8 * Math.max(hShort, rampGate)) *
+        (0.20 + 0.80 * Math.max(hShort, rampGate)) *
         volTrust *
         acfTrust *
         (0.5 + 0.5 * rShift) +
@@ -492,22 +667,26 @@ export class SmartETA {
       0.02,
       (1.0 - hShort) *
         (1.0 - 0.85 * rShift) *
-        (1.0 - 0.9 * rampGate) *
+        (1.0 - 0.90 * rampGate) *
         (0.6 + 0.8 * (1.0 - acfTrust * volTrust)),
     );
 
     const wSum = wFast + wMid + wSlow + wCum;
     let vPred = (wFast * vFast + wMid * vMid + wSlow * vSlow + wCum * vCum) / wSum;
-    vPred *= Math.exp(Math.min(JENSEN_BOOST * this._volVar, 0.3));
+    vPred *= Math.exp(Math.min(JENSEN_BOOST * this._volVar, 0.30));
 
     let rawEta: number;
-    if (stalled && this._vActive > EPS) {
+    if (stalled && this._vActive > EPS && !isChunkedMode) {
       const stallFrac = this._stallEmaNum / Math.max(this._stallEmaDen, EPS);
-      const vActEff = this._vActive * Math.max(1.0 - STALL_DUTY_WEIGHT * stallFrac, 0.2);
+      const vActEff = this._vActive * Math.max(1.0 - STALL_DUTY_WEIGHT * stallFrac, 0.20);
       const vEff = Math.max(0.5 * vPred + 0.5 * vActEff, floorV);
       const remStall = (STALL_ALPHA + this._stallDur) / Math.max(STALL_BETA - 1.0, 0.25);
       this._estimatedSpeed = vEff;
       rawEta = remaining / vEff + remStall;
+    } else if (isChunkedMode) {
+      const vChunk = Math.max(0.5 * vCum + 0.3 * vSlow + 0.2 * vMid, floorV);
+      this._estimatedSpeed = vChunk;
+      rawEta = remaining / vChunk;
     } else {
       if (vPred <= EPS) {
         this._smoothTEnd = null;
@@ -533,28 +712,49 @@ export class SmartETA {
     return etaOut;
   }
 
-  /** Return an immutable snapshot of all current progress & ETA metrics. */
-  public snapshot(): ETASnapshot {
+  /** Increment completed units by `delta` and return estimated remaining seconds. */
+  public advance(delta: number, timestamp?: number): number | null {
+    if (!Number.isFinite(delta)) {
+      return this._etaSeconds;
+    }
+    return this.update(this._completed + (delta > 0.0 ? delta : 0.0), timestamp);
+  }
+
+  /** Return an immutable snapshot of current progress & ETA metrics. */
+  public snapshot(timestamp?: number): ETASnapshot {
+    const eta = timestamp === undefined ? this._etaSeconds : this.predict(timestamp);
     return Object.freeze({
       completed: this._completed,
       total: this._total,
       remaining: this.remaining,
       progress: this.progress,
       elapsedSeconds: this._elapsed,
-      etaSeconds: this._etaSeconds,
+      etaSeconds: eta,
       speed: this._estimatedSpeed,
       isStalled: this._isStalled,
       isFinished: this.isFinished,
-      etaFormatted: this.formatEta(),
+      isPaused: this.isPaused,
+      etaFormatted: formatEta(eta),
     });
   }
 
-  /** Format current ETA into a human-readable string (exact 1:1 parity with Python). */
+  /** JSON serialization helper (`JSON.stringify(eta)`). */
+  public toJSON(): ETASnapshot {
+    return this.snapshot();
+  }
+
+  /** Human-readable debug summary. */
+  public toString(): string {
+    const pct = this._total === null ? "?%" : `${(this.progress * 100.0).toFixed(1)}%`;
+    return `SmartETA(${pct}, eta=${this.formatEta()})`;
+  }
+
+  /** Format current ETA into a human-readable string. */
   public formatEta(): string {
     return formatEta(this._etaSeconds);
   }
 
-  /** Format estimated speed (e.g. `42.5 MB/s` for bytes or `120.0 items/s`). */
+  /** Format current estimated speed (e.g. `42.5 MB/s`). */
   public formatSpeed(unit = "B"): string {
     return formatSpeed(this._estimatedSpeed, unit);
   }

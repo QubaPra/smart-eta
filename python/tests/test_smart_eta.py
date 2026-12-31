@@ -182,3 +182,78 @@ def test_cross_language_vectors_match() -> None:
                 assert out is not None
                 assert out == pytest.approx(exp, rel=1e-6, abs=1e-6)
             assert eta.format_eta() == step["expected_formatted"]
+
+
+def test_v11_initial_resume_offset() -> None:
+    # Resuming a 1000 MB download at 600 MB with 10 MB/s -> remaining 400 MB -> ~40s
+    eta = SmartETA(total=1000.0, start_time=0.0, initial=600.0)
+    assert eta.completed == 600.0
+    assert eta.progress == pytest.approx(0.6)
+    assert eta.remaining == pytest.approx(400.0)
+    assert not eta.is_finished
+
+    e1 = eta.update(610.0, timestamp=1.0)
+    assert e1 is not None
+    # Without initial offset, speed would look like 610 MB/s (ETA ~0.6s); with initial=600, ~39s!
+    assert 35.0 <= e1 <= 43.0
+    assert eta.estimated_speed is not None and 8.0 <= eta.estimated_speed <= 12.0
+
+
+def test_v11_pause_resume_and_predict() -> None:
+    eta = SmartETA(total=1000.0, start_time=0.0, smoothness=0.4)
+    e1 = eta.update(100.0, timestamp=10.0)
+    assert e1 is not None
+
+    # Side-effect-free predict() counts down smoothly without altering state or triggering stall
+    p1 = eta.predict(timestamp=13.0)
+    assert p1 == pytest.approx(e1 - 3.0)
+    assert not eta.is_stalled
+    assert eta.elapsed == pytest.approx(10.0)
+
+    # Pause for 500 seconds (e.g., laptop sleep or ML validation)
+    eta.pause(timestamp=10.0)
+    assert eta.is_paused
+    # Updates while paused are ignored, and predict stays frozen
+    assert eta.update(150.0, timestamp=200.0) == pytest.approx(e1)
+    assert eta.predict(timestamp=300.0) == pytest.approx(e1)
+
+    eta.resume(timestamp=510.0)
+    assert not eta.is_paused
+    # Next 10s of active work (100 MB) should see dt=10s, elapsed=20s, ETA ~80s!
+    e2 = eta.update(200.0, timestamp=520.0)
+    assert e2 is not None
+    assert 75.0 <= e2 <= 85.0
+    assert eta.elapsed == pytest.approx(20.0)
+
+
+def test_v11_set_total_and_unknown_total() -> None:
+    eta = SmartETA(total=None, start_time=0.0)
+    assert eta.total is None and eta.progress is None and eta.remaining is None
+    assert eta.update(100.0, timestamp=10.0) is None
+    assert eta.estimated_speed is not None and eta.estimated_speed > 5.0
+
+    # Discover total mid-run without losing learned speed
+    e_disc = eta.set_total(500.0)
+    assert e_disc is not None and 35.0 <= e_disc <= 45.0
+    assert eta.progress == pytest.approx(0.2)
+    assert eta.remaining == pytest.approx(400.0)
+
+    # Shrink total below completed -> immediately finished
+    assert eta.set_total(50.0) == 0.0
+    assert eta.is_finished
+
+
+def test_v11_false_stall_unstick_usb_cache() -> None:
+    # 5s at 500 MB/s (RAM cache) -> steady 15 MB/s (USB flash, < 5% of 500 MB/s)
+    eta = SmartETA(total=5000.0, start_time=0.0)
+    c = 0.0
+    for t in range(1, 6):
+        c += 500.0
+        eta.update(c, timestamp=float(t))
+    # Now drop to steady 15 MB/s for 8 seconds
+    for t in range(6, 14):
+        c += 15.0
+        eta.update(c, timestamp=float(t))
+    # After >= 5s of steady positive flow, must NOT remain stuck in is_stalled=True!
+    assert not eta.is_stalled
+

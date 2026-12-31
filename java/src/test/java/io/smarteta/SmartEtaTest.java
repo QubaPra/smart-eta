@@ -104,7 +104,7 @@ public final class SmartEtaTest {
             cases++;
             cur = arrEnd + 1;
         }
-        check(cases == 5 && steps > 30, "all 5 spec cases parsed");
+        check(cases == 6 && steps > 50, "all 6 spec cases parsed");
         System.out.printf(Locale.ROOT, "  [PASS] java_exact_1_to_1_parity (%d cases, %d steps)%n", cases, steps);
         passed++;
     }

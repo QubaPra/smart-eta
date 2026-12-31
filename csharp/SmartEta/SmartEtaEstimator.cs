@@ -24,15 +24,22 @@ namespace SmartEta
         /// </summary>
         public double MinUpdateInterval { get; }
 
+        /// <summary>
+        /// Optional starting completed work offset (e.g. resuming a download or checkpoint).
+        /// </summary>
+        public double Initial { get; }
+
         /// <summary>Creates options for <see cref="SmartEtaEstimator"/>.</summary>
         public SmartEtaOptions(
             double? startTime = null,
             double smoothness = 0.0,
-            double minUpdateInterval = 0.0)
+            double minUpdateInterval = 0.0,
+            double initial = 0.0)
         {
             StartTime = startTime;
             Smoothness = smoothness;
             MinUpdateInterval = minUpdateInterval;
+            Initial = initial;
         }
     }
 
@@ -219,11 +226,17 @@ namespace SmartEta
             }
         }
 
+        /// <summary>Whether the estimator is currently paused.</summary>
+        public bool IsPaused => _pausedAt.HasValue;
+
+        private double _initial;
         private double _startTime;
         private double _prevT;
         private double _prevC;
         private double _lastT;
         private double? _baseEta;
+        private double? _pausedAt;
+        private double _pausedTotal;
 
         private double _numF, _denF;
         private double _numM, _denM;
@@ -241,6 +254,17 @@ namespace SmartEta
         private double _stallDur, _stallEmaNum, _stallEmaDen;
         private double? _smoothTEnd;
 
+        private double _lastActiveT;
+        private double _burstCount;
+        private double _burstIntervalEma;
+        private double _burstIntervalVar;
+
+        private double _lowFlowDur;
+        private double _lowFlowC0;
+        private double _lowFlowT0;
+        private double _lowFlowVEma;
+        private double _lowFlowVVar;
+
         /// <summary>Creates a new <see cref="SmartEtaEstimator"/> with optional configuration.</summary>
         public SmartEtaEstimator(double total, SmartEtaOptions options = default)
         {
@@ -248,11 +272,13 @@ namespace SmartEta
                 throw new ArgumentOutOfRangeException(nameof(options), "Smoothness must be finite.");
             if (!IsFinite(options.MinUpdateInterval) || options.MinUpdateInterval < 0.0)
                 throw new ArgumentOutOfRangeException(nameof(options), "MinUpdateInterval must be finite and >= 0.");
+            if (!IsFinite(options.Initial) || options.Initial < 0.0)
+                throw new ArgumentOutOfRangeException(nameof(options), "Initial must be finite and >= 0.");
 
             double sm = Clamp(options.Smoothness, 0.0, 1.0);
             Smoothness = sm == 0.0 ? 0.0 : sm;
             MinUpdateInterval = options.MinUpdateInterval == 0.0 ? 0.0 : options.MinUpdateInterval;
-            Reset(total, options.StartTime);
+            Reset(total, options.StartTime, options.Initial);
         }
 
         private static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
@@ -267,25 +293,34 @@ namespace SmartEta
         /// Reset estimator state for a new task (preserves <see cref="Smoothness"/> and <see cref="MinUpdateInterval"/>).
         /// Atomic on error: if validation fails, existing state is untouched.
         /// </summary>
-        public void Reset(double? total = null, double? startTime = null)
+        public void Reset(double? total = null, double? startTime = null, double initial = 0.0)
         {
             double rawTot = total ?? Total;
             if (!IsFinite(rawTot) || rawTot < 0.0)
                 throw new ArgumentOutOfRangeException(nameof(total), "Total must be finite and >= 0.");
             double tot = rawTot == 0.0 ? 0.0 : rawTot;
 
+            if (!IsFinite(initial) || initial < 0.0)
+                throw new ArgumentOutOfRangeException(nameof(initial), "Initial must be finite and >= 0.");
+            double initC = initial == 0.0 ? 0.0 : initial;
+
             double t0 = startTime ?? NowSeconds();
             if (!IsFinite(t0))
                 throw new ArgumentOutOfRangeException(nameof(startTime), "StartTime must be finite.");
+            t0 = t0 == 0.0 ? 0.0 : t0;
 
-            double? initEta = tot == 0.0 ? 0.0 : (double?)null;
+            bool finished = tot == 0.0 || initC >= tot;
+            double? initEta = finished ? 0.0 : (double?)null;
 
             Total = tot;
+            _initial = initC;
             _startTime = t0;
             _prevT = t0;
-            _prevC = 0.0;
+            _prevC = initC;
             _lastT = t0;
             _baseEta = initEta;
+            _pausedAt = null;
+            _pausedTotal = 0.0;
 
             _numF = _denF = 0.0;
             _numM = _denM = 0.0;
@@ -304,12 +339,94 @@ namespace SmartEta
 
             _stallDur = _stallEmaNum = _stallEmaDen = 0.0;
             IsStalled = false;
-            _smoothTEnd = null;
+            _smoothTEnd = finished ? t0 : (double?)null;
 
-            Completed = 0.0;
+            _lastActiveT = t0;
+            _burstCount = 0.0;
+            _burstIntervalEma = 0.0;
+            _burstIntervalVar = 0.0;
+
+            _lowFlowDur = 0.0;
+            _lowFlowC0 = initC;
+            _lowFlowT0 = t0;
+            _lowFlowVEma = 0.0;
+            _lowFlowVVar = 0.0;
+
+            Completed = initC;
             ElapsedSeconds = 0.0;
             EstimatedSpeed = null;
             EtaSeconds = initEta;
+        }
+
+        /// <summary>Dynamically update <see cref="Total"/> mid-run without resetting learned speed.</summary>
+        public double? SetTotal(double total)
+        {
+            if (!IsFinite(total) || total < 0.0)
+                throw new ArgumentOutOfRangeException(nameof(total), "Total must be finite and >= 0.");
+            double tot = total == 0.0 ? 0.0 : total;
+            Total = tot;
+
+            if (tot <= 0.0 || Completed >= tot)
+            {
+                IsStalled = false;
+                _baseEta = 0.0;
+                _smoothTEnd = _lastT;
+                EtaSeconds = 0.0;
+                return 0.0;
+            }
+
+            if (EstimatedSpeed.HasValue && EstimatedSpeed.Value > Eps)
+            {
+                double eta = (tot - Completed) / EstimatedSpeed.Value;
+                if (IsFinite(eta))
+                {
+                    _baseEta = eta;
+                    _smoothTEnd = _lastT + eta;
+                    EtaSeconds = eta;
+                    return eta;
+                }
+            }
+            return EtaSeconds;
+        }
+
+        /// <summary>Pause elapsed time and speed tracking (e.g. user pause or app backgrounding).</summary>
+        public void Pause(double? timestamp = null)
+        {
+            if (_pausedAt.HasValue) return;
+            double t = timestamp ?? NowSeconds();
+            if (!IsFinite(t)) return;
+            _pausedAt = t >= _lastT ? t : _lastT;
+        }
+
+        /// <summary>Resume tracking after <see cref="Pause"/>, excluding paused duration from EMAs.</summary>
+        public void Resume(double? timestamp = null)
+        {
+            if (!_pausedAt.HasValue) return;
+            double t = timestamp ?? NowSeconds();
+            if (!IsFinite(t)) return;
+            double pauseDur = Math.Max(t - _pausedAt.Value, 0.0);
+            _pausedTotal += pauseDur;
+            _prevT += pauseDur;
+            _lastT += pauseDur;
+            _lastActiveT += pauseDur;
+            _lowFlowT0 += pauseDur;
+            if (_smoothTEnd.HasValue)
+                _smoothTEnd = _smoothTEnd.Value + pauseDur;
+            _pausedAt = null;
+        }
+
+        /// <summary>Side-effect-free ETA countdown for high-frequency UI loops (e.g. Unity Update at 60 FPS).</summary>
+        public double? Predict(double? timestamp = null)
+        {
+            if (IsFinished) return 0.0;
+            if (!EtaSeconds.HasValue) return null;
+            if (_pausedAt.HasValue) return EtaSeconds;
+            double t = timestamp ?? NowSeconds();
+            if (!IsFinite(t)) return EtaSeconds;
+            double dtSince = t - _lastT;
+            if (dtSince <= 0.0) return EtaSeconds;
+            double rem = EtaSeconds.Value - dtSince;
+            return rem > 0.0 ? rem : 0.0;
         }
 
         /// <summary>Increment completed units by <paramref name="delta"/> and return estimated remaining seconds.</summary>
@@ -343,11 +460,15 @@ namespace SmartEta
         /// </summary>
         public double? Update(double completed, double? timestamp = null)
         {
+            if (_pausedAt.HasValue)
+                return EtaSeconds;
+
             double t = timestamp ?? NowSeconds();
             if (!IsFinite(completed) || !IsFinite(t))
                 return EtaSeconds;
 
-            double c = completed > Completed ? completed : Completed;
+            double cRaw = completed > Completed ? completed : Completed;
+            double c = cRaw == 0.0 ? 0.0 : cRaw;
             Completed = c;
 
             if (Total <= 0.0 || c >= Total)
@@ -355,7 +476,7 @@ namespace SmartEta
                 _lastT = t > _lastT ? t : _lastT;
                 _prevT = t > _prevT ? t : _prevT;
                 _prevC = c;
-                ElapsedSeconds = Math.Max(_lastT - _startTime, 0.0);
+                ElapsedSeconds = Math.Max(_lastT - _startTime - _pausedTotal, 0.0);
                 IsStalled = false;
                 _smoothTEnd = _lastT;
                 _baseEta = 0.0;
@@ -373,7 +494,7 @@ namespace SmartEta
             if (MinUpdateInterval > 0.0 && dt < MinUpdateInterval && _baseEta.HasValue)
             {
                 _lastT = t;
-                ElapsedSeconds = Math.Max(t - _startTime, 0.0);
+                ElapsedSeconds = Math.Max(t - _startTime - _pausedTotal, 0.0);
                 double fastEta = Math.Max(_baseEta.Value - dt, 0.0);
                 EtaSeconds = fastEta;
                 return fastEta;
@@ -383,14 +504,15 @@ namespace SmartEta
             _lastT = t;
             _prevT = t;
             _prevC = c;
-            ElapsedSeconds = t - _startTime;
+            ElapsedSeconds = Math.Max(t - _startTime - _pausedTotal, 0.0);
             double remaining = Math.Max(Total - c, 0.0);
 
             if (ElapsedSeconds <= 0.0)
                 return EtaSeconds;
 
+            double workDone = Math.Max(c - _initial, 0.0);
             double vInst = dc / dt;
-            double vCum = c > 0.0 ? c / ElapsedSeconds : 0.0;
+            double vCum = workDone > 0.0 ? workDone / ElapsedSeconds : 0.0;
 
             // Bias-corrected continuous-time multi-scale EMAs
             double df = Math.Exp(-dt / TauFast);
@@ -410,7 +532,40 @@ namespace SmartEta
 
             // Detect temporary stall / disconnect
             double vRef = _vActive > Eps ? _vActive : Math.Max(Math.Max(vCum, vmRaw), Eps);
-            bool stalled = dc <= 0.0 || vInst < 0.05 * vRef;
+            bool rawStalled = dc <= 0.0 || vInst < 0.05 * vRef;
+
+            if (rawStalled && dc > 0.0)
+            {
+                if (_lowFlowDur == 0.0)
+                {
+                    _lowFlowC0 = c - dc;
+                    _lowFlowT0 = t - dt;
+                    _lowFlowVEma = vInst;
+                    _lowFlowVVar = 0.0;
+                }
+                else
+                {
+                    double dvLf = Math.Log(Math.Max(vInst, Eps) / Math.Max(_lowFlowVEma, Eps));
+                    _lowFlowVEma = 0.7 * _lowFlowVEma + 0.3 * vInst;
+                    _lowFlowVVar = 0.7 * _lowFlowVVar + 0.3 * Math.Min(dvLf * dvLf, 4.0);
+                }
+                _lowFlowDur += dt;
+                if (_lowFlowDur >= 5.0 && Math.Sqrt(Math.Max(_lowFlowVVar, 0.0)) <= 0.28)
+                {
+                    rawStalled = false;
+                    double vTier = Math.Max((c - _lowFlowC0) / Math.Max(t - _lowFlowT0, dt), vInst);
+                    _vActive = vTier;
+                    _actDen = Math.Min(_actDen, _lowFlowDur);
+                    _actNum = vTier * _actDen;
+                    _lowFlowDur = 0.0;
+                }
+            }
+            else
+            {
+                _lowFlowDur = 0.0;
+            }
+
+            bool stalled = rawStalled;
             IsStalled = stalled;
 
             double dsEma = Math.Exp(-dt / 50.0);
@@ -423,20 +578,48 @@ namespace SmartEta
             }
             else
             {
+                double gap = t - _lastActiveT;
+                if (_stallDur > 0.0 && gap > dt * 1.5)
+                {
+                    _burstCount += 1.0;
+                    if (_burstCount == 1.0)
+                    {
+                        _burstIntervalEma = gap;
+                        _burstIntervalVar = 0.0;
+                    }
+                    else
+                    {
+                        double diffG = gap - _burstIntervalEma;
+                        _burstIntervalEma = 0.7 * _burstIntervalEma + 0.3 * gap;
+                        _burstIntervalVar = 0.7 * _burstIntervalVar + 0.3 * (diffG * diffG);
+                    }
+                }
+                else if (_stallDur == 0.0)
+                {
+                    _burstCount = Math.Max(0.0, _burstCount - 0.5);
+                }
+
+                double cvGapAct = Math.Sqrt(Math.Max(_burstIntervalVar, 0.0)) / Math.Max(_burstIntervalEma, Eps);
+                bool chunkedConfirmed = _burstCount >= 3.0 && cvGapAct < 0.65;
+
+                double effDtAct = (chunkedConfirmed && _stallDur > 0.0) ? gap : dt;
+                _lastActiveT = t;
                 _stallDur = 0.0;
-                double da = Math.Exp(-dt / 25.0);
+
+                double da = Math.Exp(-effDtAct / 25.0);
                 _actNum = da * _actNum + dc;
-                _actDen = da * _actDen + dt;
+                _actDen = da * _actDen + effDtAct;
                 _vActive = _actNum / _actDen;
 
                 if (vInst > Eps && vsRaw > Eps && vCum > Eps)
                 {
-                    double dev = Math.Log(vInst / vsRaw);
+                    double vObs = Math.Max(chunkedConfirmed ? (dc / effDtAct) : vInst, Eps);
+                    double dev = Math.Log(vObs / vsRaw);
                     double cDec = Math.Exp(-dt / 60.0);
                     double aV = 1.0 - cDec;
                     _volVar = cDec * _volVar + aV * Math.Min(dev * dev, 4.0);
 
-                    double xInst = Math.Log(vInst);
+                    double xInst = Math.Log(vObs);
                     if (!_xPrev.HasValue)
                     {
                         _muLog = xInst;
@@ -453,11 +636,16 @@ namespace SmartEta
                         _nAct += 1.0;
                     }
 
-                    double diffCum = Clamp(Math.Log(vInst / vCum), -2.0, 2.0);
+                    double diffCum = Clamp(Math.Log(vObs / vCum), -2.0, 2.0);
                     _cusumPos = Math.Max(0.0, cDec * _cusumPos + (diffCum - 0.15) * dt);
                     _cusumNeg = Math.Max(0.0, cDec * _cusumNeg + (-diffCum - 0.15) * dt);
                 }
             }
+
+            double cvGap = Math.Sqrt(Math.Max(_burstIntervalVar, 0.0)) / Math.Max(_burstIntervalEma, Eps);
+            bool isChunkedMode = _burstCount >= 3.0
+                && cvGap < 0.65
+                && _stallDur <= 1.5 * Math.Max(_burstIntervalEma, 2.0);
 
             if (vCum <= Eps)
             {
@@ -535,7 +723,7 @@ namespace SmartEta
             vPred *= Math.Exp(Math.Min(JensenBoost * _volVar, 0.30));
 
             double rawEta;
-            if (stalled && _vActive > Eps)
+            if (stalled && _vActive > Eps && !isChunkedMode)
             {
                 double stallFrac = _stallEmaNum / Math.Max(_stallEmaDen, Eps);
                 double vActEff = _vActive * Math.Max(1.0 - StallDutyWeight * stallFrac, 0.20);
@@ -543,6 +731,12 @@ namespace SmartEta
                 double remStall = (StallAlpha + _stallDur) / Math.Max(StallBeta - 1.0, 0.25);
                 EstimatedSpeed = vEff;
                 rawEta = (remaining / vEff) + remStall;
+            }
+            else if (isChunkedMode)
+            {
+                double vChunk = Math.Max(0.5 * vCum + 0.3 * vSlow + 0.2 * vMid, floorV);
+                EstimatedSpeed = vChunk;
+                rawEta = remaining / vChunk;
             }
             else
             {

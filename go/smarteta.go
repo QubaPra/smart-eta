@@ -55,6 +55,7 @@ var (
 	ErrInvalidStartTime         = errors.New("smarteta: startTime must be finite")
 	ErrInvalidSmoothness        = errors.New("smarteta: smoothness must be finite")
 	ErrInvalidMinUpdateInterval = errors.New("smarteta: minUpdateInterval must be finite and >= 0")
+	ErrInvalidInitial           = errors.New("smarteta: initial must be finite and >= 0")
 )
 
 type config struct {
@@ -62,6 +63,7 @@ type config struct {
 	startTime         float64
 	smoothness        float64
 	minUpdateInterval float64
+	initial           float64
 }
 
 // Option configures an Estimator constructed by New or reconfigured by Reset.
@@ -90,6 +92,13 @@ func WithSmoothness(smoothness float64) Option {
 func WithMinUpdateInterval(seconds float64) Option {
 	return func(c *config) {
 		c.minUpdateInterval = seconds
+	}
+}
+
+// WithInitial sets an optional starting completed work offset (e.g. resuming a download).
+func WithInitial(initial float64) Option {
+	return func(c *config) {
+		c.initial = initial
 	}
 }
 
@@ -123,6 +132,7 @@ type Estimator struct {
 	minUpdateInterval float64
 
 	total          float64
+	initial        float64
 	completed      float64
 	elapsedSeconds float64
 	hasEta         bool
@@ -131,13 +141,16 @@ type Estimator struct {
 	estimatedSpeed float64
 	isStalled      bool
 
-	origin    time.Time
-	startTime float64
-	prevT     float64
-	prevC     float64
-	lastT     float64
-	hasBase   bool
-	baseEta   float64
+	origin      time.Time
+	startTime   float64
+	prevT       float64
+	prevC       float64
+	lastT       float64
+	hasBase     bool
+	baseEta     float64
+	hasPaused   bool
+	pausedAt    float64
+	pausedTotal float64
 
 	numF, denF float64
 	numM, denM float64
@@ -161,6 +174,17 @@ type Estimator struct {
 
 	hasSmoothEnd bool
 	smoothTEnd   float64
+
+	lastActiveT      float64
+	burstCount       float64
+	burstIntervalEma float64
+	burstIntervalVar float64
+
+	lowFlowDur  float64
+	lowFlowC0   float64
+	lowFlowT0   float64
+	lowFlowVEma float64
+	lowFlowVVar float64
 }
 
 // New creates a new Estimator with the given total work units and optional settings.
@@ -183,12 +207,15 @@ func New(total float64, opts ...Option) (*Estimator, error) {
 	if !isFinite(cfg.minUpdateInterval) || cfg.minUpdateInterval < 0.0 {
 		return nil, ErrInvalidMinUpdateInterval
 	}
+	if !isFinite(cfg.initial) || cfg.initial < 0.0 {
+		return nil, ErrInvalidInitial
+	}
 
 	e := &Estimator{
 		smoothness:        normalizeZero(clamp(cfg.smoothness, 0.0, 1.0)),
 		minUpdateInterval: normalizeZero(cfg.minUpdateInterval),
 	}
-	e.initState(total, cfg.hasStartTime, cfg.startTime)
+	e.initState(total, cfg.hasStartTime, cfg.startTime, cfg.initial)
 	return e, nil
 }
 
@@ -226,35 +253,48 @@ func (e *Estimator) Reset(total float64, opts ...Option) error {
 	if !isFinite(cfg.minUpdateInterval) || cfg.minUpdateInterval < 0.0 {
 		return ErrInvalidMinUpdateInterval
 	}
+	if !isFinite(cfg.initial) || cfg.initial < 0.0 {
+		return ErrInvalidInitial
+	}
 
 	e.smoothness = normalizeZero(clamp(cfg.smoothness, 0.0, 1.0))
 	e.minUpdateInterval = normalizeZero(cfg.minUpdateInterval)
-	e.initState(total, cfg.hasStartTime, cfg.startTime)
+	e.initState(total, cfg.hasStartTime, cfg.startTime, cfg.initial)
 	return nil
 }
 
-func (e *Estimator) initState(total float64, hasStartTime bool, startTime float64) {
+func (e *Estimator) initState(total float64, hasStartTime bool, startTime, initial float64) {
 	e.origin = time.Now()
 	st := 0.0
 	if hasStartTime {
 		st = normalizeZero(startTime)
 	}
+	initC := normalizeZero(initial)
 	e.total = normalizeZero(total)
+	e.initial = initC
 	e.startTime = st
 	e.prevT = st
-	e.prevC = 0.0
+	e.prevC = initC
 	e.lastT = st
+	e.hasPaused = false
+	e.pausedAt = 0.0
+	e.pausedTotal = 0.0
 
-	if e.total <= 0.0 {
+	finished := e.total <= 0.0 || initC >= e.total
+	if finished {
 		e.hasBase = true
 		e.baseEta = 0.0
 		e.hasEta = true
 		e.etaSeconds = 0.0
+		e.hasSmoothEnd = true
+		e.smoothTEnd = st
 	} else {
 		e.hasBase = false
 		e.baseEta = 0.0
 		e.hasEta = false
 		e.etaSeconds = 0.0
+		e.hasSmoothEnd = false
+		e.smoothTEnd = 0.0
 	}
 
 	e.numF, e.denF = 0.0, 0.0
@@ -275,13 +315,124 @@ func (e *Estimator) initState(total float64, hasStartTime bool, startTime float6
 
 	e.stallDur, e.stallEmaNum, e.stallEmaDen = 0.0, 0.0, 0.0
 	e.isStalled = false
-	e.hasSmoothEnd = false
-	e.smoothTEnd = 0.0
 
-	e.completed = 0.0
+	e.lastActiveT = st
+	e.burstCount = 0.0
+	e.burstIntervalEma = 0.0
+	e.burstIntervalVar = 0.0
+
+	e.lowFlowDur = 0.0
+	e.lowFlowC0 = initC
+	e.lowFlowT0 = st
+	e.lowFlowVEma = 0.0
+	e.lowFlowVVar = 0.0
+
+	e.completed = initC
 	e.elapsedSeconds = 0.0
 	e.hasSpeed = false
 	e.estimatedSpeed = 0.0
+}
+
+// SetTotal dynamically updates total mid-run without resetting learned speed.
+func (e *Estimator) SetTotal(total float64) (float64, bool, error) {
+	if !isFinite(total) || total < 0.0 {
+		eta, ok := e.EtaSeconds()
+		return eta, ok, ErrInvalidTotal
+	}
+	tot := normalizeZero(total)
+	e.total = tot
+
+	if tot <= 0.0 || e.completed >= tot {
+		e.isStalled = false
+		e.hasBase = true
+		e.baseEta = 0.0
+		e.hasSmoothEnd = true
+		e.smoothTEnd = e.lastT
+		e.hasEta = true
+		e.etaSeconds = 0.0
+		return 0.0, true, nil
+	}
+
+	if e.hasSpeed && e.estimatedSpeed > eps {
+		eta := (tot - e.completed) / e.estimatedSpeed
+		if isFinite(eta) {
+			e.hasBase = true
+			e.baseEta = eta
+			e.hasSmoothEnd = true
+			e.smoothTEnd = e.lastT + eta
+			e.hasEta = true
+			e.etaSeconds = eta
+			return eta, true, nil
+		}
+	}
+	eta, ok := e.EtaSeconds()
+	return eta, ok, nil
+}
+
+// Pause pauses elapsed time and speed tracking using the internal monotonic clock.
+func (e *Estimator) Pause() {
+	e.PauseAt(e.startTime + time.Since(e.origin).Seconds())
+}
+
+// PauseAt pauses elapsed time and speed tracking at an explicit timestamp (seconds).
+func (e *Estimator) PauseAt(timestamp float64) {
+	if e.hasPaused || !isFinite(timestamp) {
+		return
+	}
+	e.hasPaused = true
+	if timestamp >= e.lastT {
+		e.pausedAt = timestamp
+	} else {
+		e.pausedAt = e.lastT
+	}
+}
+
+// Resume resumes tracking after Pause using the internal monotonic clock.
+func (e *Estimator) Resume() {
+	e.ResumeAt(e.startTime + time.Since(e.origin).Seconds())
+}
+
+// ResumeAt resumes tracking after PauseAt, excluding paused duration from EMAs & elapsed.
+func (e *Estimator) ResumeAt(timestamp float64) {
+	if !e.hasPaused || !isFinite(timestamp) {
+		return
+	}
+	pauseDur := math.Max(timestamp-e.pausedAt, 0.0)
+	e.pausedTotal += pauseDur
+	e.prevT += pauseDur
+	e.lastT += pauseDur
+	e.lastActiveT += pauseDur
+	e.lowFlowT0 += pauseDur
+	if e.hasSmoothEnd {
+		e.smoothTEnd += pauseDur
+	}
+	e.hasPaused = false
+}
+
+// IsPaused reports whether the estimator is currently paused.
+func (e *Estimator) IsPaused() bool { return e.hasPaused }
+
+// Predict returns a side-effect-free ETA countdown using the internal monotonic clock.
+func (e *Estimator) Predict() (float64, bool) {
+	return e.PredictAt(e.startTime + time.Since(e.origin).Seconds())
+}
+
+// PredictAt returns a side-effect-free ETA countdown at an explicit timestamp (seconds).
+func (e *Estimator) PredictAt(timestamp float64) (float64, bool) {
+	if e.IsFinished() {
+		return 0.0, true
+	}
+	if !e.hasEta {
+		return 0.0, false
+	}
+	if e.hasPaused || !isFinite(timestamp) {
+		return e.etaSeconds, true
+	}
+	dtSince := timestamp - e.lastT
+	if dtSince <= 0.0 {
+		return e.etaSeconds, true
+	}
+	return math.Max(e.etaSeconds-dtSince, 0.0), true
 }
 
 // Update records cumulative completed units using the internal monotonic clock
@@ -327,7 +478,7 @@ func (e *Estimator) applyDisplaySmoothing(rawEta, timestamp, dt float64) float64
 // and returns (etaSeconds, true) when an estimate is available.
 // Non-finite inputs (NaN / Inf) are safely ignored without corrupting state.
 func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
-	if !isFinite(completed) || !isFinite(timestamp) {
+	if e.hasPaused || !isFinite(completed) || !isFinite(timestamp) {
 		return e.EtaSeconds()
 	}
 
@@ -346,7 +497,7 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 			e.prevT = timestamp
 		}
 		e.prevC = c
-		e.elapsedSeconds = math.Max(e.lastT-e.startTime, 0.0)
+		e.elapsedSeconds = math.Max(e.lastT-e.startTime-e.pausedTotal, 0.0)
 		e.isStalled = false
 		e.hasSmoothEnd = true
 		e.smoothTEnd = e.lastT
@@ -368,7 +519,7 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 
 	if e.minUpdateInterval > 0.0 && dt < e.minUpdateInterval && e.hasBase {
 		e.lastT = timestamp
-		e.elapsedSeconds = math.Max(timestamp-e.startTime, 0.0)
+		e.elapsedSeconds = math.Max(timestamp-e.startTime-e.pausedTotal, 0.0)
 		fastEta := math.Max(e.baseEta-dt, 0.0)
 		e.hasEta = true
 		e.etaSeconds = fastEta
@@ -379,17 +530,18 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 	e.lastT = timestamp
 	e.prevT = timestamp
 	e.prevC = c
-	e.elapsedSeconds = timestamp - e.startTime
+	e.elapsedSeconds = math.Max(timestamp-e.startTime-e.pausedTotal, 0.0)
 	remaining := math.Max(e.total-c, 0.0)
 
 	if e.elapsedSeconds <= 0.0 {
 		return e.EtaSeconds()
 	}
 
+	workDone := math.Max(c-e.initial, 0.0)
 	vInst := dc / dt
 	vCum := 0.0
-	if c > 0.0 {
-		vCum = c / e.elapsedSeconds
+	if workDone > 0.0 {
+		vCum = workDone / e.elapsedSeconds
 	}
 
 	// Bias-corrected continuous-time multi-scale EMAs.
@@ -420,7 +572,33 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 	if vRef <= eps {
 		vRef = math.Max(math.Max(vCum, vmRaw), eps)
 	}
-	stalled := dc <= 0.0 || vInst < 0.05*vRef
+	rawStalled := dc <= 0.0 || vInst < 0.05*vRef
+
+	if rawStalled && dc > 0.0 {
+		if e.lowFlowDur == 0.0 {
+			e.lowFlowC0 = c - dc
+			e.lowFlowT0 = timestamp - dt
+			e.lowFlowVEma = vInst
+			e.lowFlowVVar = 0.0
+		} else {
+			dvLf := math.Log(math.Max(vInst, eps) / math.Max(e.lowFlowVEma, eps))
+			e.lowFlowVEma = 0.7*e.lowFlowVEma + 0.3*vInst
+			e.lowFlowVVar = 0.7*e.lowFlowVVar + 0.3*math.Min(dvLf*dvLf, 4.0)
+		}
+		e.lowFlowDur += dt
+		if e.lowFlowDur >= 5.0 && math.Sqrt(math.Max(e.lowFlowVVar, 0.0)) <= 0.28 {
+			rawStalled = false
+			vTier := math.Max((c-e.lowFlowC0)/math.Max(timestamp-e.lowFlowT0, dt), vInst)
+			e.vActive = vTier
+			e.actDen = math.Min(e.actDen, e.lowFlowDur)
+			e.actNum = vTier * e.actDen
+			e.lowFlowDur = 0.0
+		}
+	} else {
+		e.lowFlowDur = 0.0
+	}
+
+	stalled := rawStalled
 	e.isStalled = stalled
 
 	dsEma := math.Exp(-dt / 50.0)
@@ -434,19 +612,50 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 	if stalled {
 		e.stallDur += dt
 	} else {
+		gap := timestamp - e.lastActiveT
+		if e.stallDur > 0.0 && gap > dt*1.5 {
+			e.burstCount += 1.0
+			if e.burstCount == 1.0 {
+				e.burstIntervalEma = gap
+				e.burstIntervalVar = 0.0
+			} else {
+				diffG := gap - e.burstIntervalEma
+				e.burstIntervalEma = 0.7*e.burstIntervalEma + 0.3*gap
+				e.burstIntervalVar = 0.7*e.burstIntervalVar + 0.3*(diffG*diffG)
+			}
+		} else if e.stallDur == 0.0 {
+			e.burstCount = math.Max(0.0, e.burstCount-0.5)
+		}
+
+		cvGapAct := math.Sqrt(math.Max(e.burstIntervalVar, 0.0)) / math.Max(e.burstIntervalEma, eps)
+		chunkedConfirmed := e.burstCount >= 3.0 && cvGapAct < 0.65
+
+		effDtAct := dt
+		if chunkedConfirmed && e.stallDur > 0.0 {
+			effDtAct = gap
+		}
+		e.lastActiveT = timestamp
 		e.stallDur = 0.0
-		da := math.Exp(-dt / 25.0)
+
+		da := math.Exp(-effDtAct / 25.0)
 		e.actNum = da*e.actNum + dc
-		e.actDen = da*e.actDen + dt
+		e.actDen = da*e.actDen + effDtAct
 		e.vActive = e.actNum / e.actDen
 
 		if vInst > eps && vsRaw > eps && vCum > eps {
-			dev := math.Log(vInst / vsRaw)
+			vObs := vInst
+			if chunkedConfirmed {
+				vObs = dc / effDtAct
+			}
+			if vObs < eps {
+				vObs = eps
+			}
+			dev := math.Log(vObs / vsRaw)
 			cDec := math.Exp(-dt / 60.0)
 			aV := 1.0 - cDec
 			e.volVar = cDec*e.volVar + aV*math.Min(dev*dev, 4.0)
 
-			xInst := math.Log(vInst)
+			xInst := math.Log(vObs)
 			if !e.hasX {
 				e.muLog = xInst
 				e.xPrev = xInst
@@ -461,11 +670,16 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 				e.nAct += 1.0
 			}
 
-			diffCum := clamp(math.Log(vInst/vCum), -2.0, 2.0)
+			diffCum := clamp(math.Log(vObs/vCum), -2.0, 2.0)
 			e.cusumPos = math.Max(0.0, cDec*e.cusumPos+(diffCum-0.15)*dt)
 			e.cusumNeg = math.Max(0.0, cDec*e.cusumNeg+(-diffCum-0.15)*dt)
 		}
 	}
+
+	cvGap := math.Sqrt(math.Max(e.burstIntervalVar, 0.0)) / math.Max(e.burstIntervalEma, eps)
+	isChunkedMode := e.burstCount >= 3.0 &&
+		cvGap < 0.65 &&
+		e.stallDur <= 1.5*math.Max(e.burstIntervalEma, 2.0)
 
 	if vCum <= eps {
 		e.hasSmoothEnd = false
@@ -538,7 +752,7 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 	vPred *= math.Exp(math.Min(jensenBoost*e.volVar, 0.30))
 
 	var rawEta float64
-	if stalled && e.vActive > eps {
+	if stalled && e.vActive > eps && !isChunkedMode {
 		stallFrac := e.stallEmaNum / math.Max(e.stallEmaDen, eps)
 		vActEff := e.vActive * math.Max(1.0-stallDutyWeight*stallFrac, 0.20)
 		vEff := math.Max(0.5*vPred+0.5*vActEff, floorV)
@@ -546,6 +760,11 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 		e.hasSpeed = true
 		e.estimatedSpeed = vEff
 		rawEta = (remaining / vEff) + remStall
+	} else if isChunkedMode {
+		vChunk := math.Max(0.5*vCum+0.3*vSlow+0.2*vMid, floorV)
+		e.hasSpeed = true
+		e.estimatedSpeed = vChunk
+		rawEta = remaining / vChunk
 	} else {
 		if vPred <= eps {
 			e.hasSmoothEnd = false

@@ -58,13 +58,15 @@ typedef enum smart_eta_status {
     SMART_ETA_ERR_INVALID_TOTAL = 2,
     SMART_ETA_ERR_INVALID_START_TIME = 3,
     SMART_ETA_ERR_INVALID_SMOOTHNESS = 4,
-    SMART_ETA_ERR_INVALID_MIN_UPDATE_INTERVAL = 5
+    SMART_ETA_ERR_INVALID_MIN_UPDATE_INTERVAL = 5,
+    SMART_ETA_ERR_INVALID_INITIAL = 6
 } smart_eta_status;
 
 typedef struct smart_eta_options {
     double start_time;          /* Initial timestamp in seconds (default 0.0). */
     double smoothness;          /* UI display smoothing in [0.0, 1.0] (default 0.0). */
     double min_update_interval; /* Min seconds between full recalculations (default 0.0). */
+    double initial;             /* Starting completed work offset (default 0.0). */
 } smart_eta_options;
 
 typedef struct smart_eta_state {
@@ -72,6 +74,7 @@ typedef struct smart_eta_state {
     double min_update_interval;
 
     double total;
+    double initial;
     double completed;
     double elapsed_seconds;
     bool has_eta;
@@ -86,6 +89,9 @@ typedef struct smart_eta_state {
     double last_t;
     bool has_base;
     double base_eta;
+    bool is_paused;
+    double paused_at;
+    double paused_total;
 
     double num_f, den_f;
     double num_m, den_m;
@@ -109,6 +115,17 @@ typedef struct smart_eta_state {
 
     bool has_smooth_end;
     double smooth_t_end;
+
+    double last_active_t;
+    double burst_count;
+    double burst_interval_ema;
+    double burst_interval_var;
+
+    double low_flow_dur;
+    double low_flow_c0;
+    double low_flow_t0;
+    double low_flow_v_ema;
+    double low_flow_v_var;
 } smart_eta_t;
 
 static inline bool smart_eta__is_finite(double x) {
@@ -134,15 +151,18 @@ static inline smart_eta_options smart_eta_default_options(void) {
     o.start_time = 0.0;
     o.smoothness = 0.0;
     o.min_update_interval = 0.0;
+    o.initial = 0.0;
     return o;
 }
 
-static inline void smart_eta__init_state(smart_eta_t *e, double total, double start_time) {
+static inline void smart_eta__init_state(smart_eta_t *e, double total, double start_time, double initial) {
     double tot = smart_eta__norm_zero(total);
     double st = smart_eta__norm_zero(start_time);
+    double init_c = smart_eta__norm_zero(initial);
 
     e->total = tot;
-    e->completed = 0.0;
+    e->initial = init_c;
+    e->completed = init_c;
     e->elapsed_seconds = 0.0;
     e->has_speed = false;
     e->estimated_speed = 0.0;
@@ -150,19 +170,27 @@ static inline void smart_eta__init_state(smart_eta_t *e, double total, double st
 
     e->start_time = st;
     e->prev_t = st;
-    e->prev_c = 0.0;
+    e->prev_c = init_c;
     e->last_t = st;
+    e->is_paused = false;
+    e->paused_at = 0.0;
+    e->paused_total = 0.0;
 
-    if (tot <= 0.0) {
+    bool finished = (tot <= 0.0) || (init_c >= tot);
+    if (finished) {
         e->has_base = true;
         e->base_eta = 0.0;
         e->has_eta = true;
         e->eta_seconds = 0.0;
+        e->has_smooth_end = true;
+        e->smooth_t_end = st;
     } else {
         e->has_base = false;
         e->base_eta = 0.0;
         e->has_eta = false;
         e->eta_seconds = 0.0;
+        e->has_smooth_end = false;
+        e->smooth_t_end = 0.0;
     }
 
     e->num_f = 0.0; e->den_f = 0.0;
@@ -185,8 +213,16 @@ static inline void smart_eta__init_state(smart_eta_t *e, double total, double st
     e->stall_ema_num = 0.0;
     e->stall_ema_den = 0.0;
 
-    e->has_smooth_end = false;
-    e->smooth_t_end = 0.0;
+    e->last_active_t = st;
+    e->burst_count = 0.0;
+    e->burst_interval_ema = 0.0;
+    e->burst_interval_var = 0.0;
+
+    e->low_flow_dur = 0.0;
+    e->low_flow_c0 = init_c;
+    e->low_flow_t0 = st;
+    e->low_flow_v_ema = 0.0;
+    e->low_flow_v_var = 0.0;
 }
 
 static inline smart_eta_status smart_eta_init(
@@ -202,10 +238,13 @@ static inline smart_eta_status smart_eta_init(
     if (!smart_eta__is_finite(o.min_update_interval) || o.min_update_interval < 0.0) {
         return SMART_ETA_ERR_INVALID_MIN_UPDATE_INTERVAL;
     }
+    if (!smart_eta__is_finite(o.initial) || o.initial < 0.0) {
+        return SMART_ETA_ERR_INVALID_INITIAL;
+    }
 
     e->smoothness = smart_eta__norm_zero(smart_eta__clamp(o.smoothness, 0.0, 1.0));
     e->min_update_interval = smart_eta__norm_zero(o.min_update_interval);
-    smart_eta__init_state(e, total, o.start_time);
+    smart_eta__init_state(e, total, o.start_time, o.initial);
     return SMART_ETA_OK;
 }
 
@@ -214,8 +253,74 @@ static inline smart_eta_status smart_eta_reset(smart_eta_t *e, double total, dou
     if (!e) return SMART_ETA_ERR_NULL_PTR;
     if (!smart_eta__is_finite(total) || total < 0.0) return SMART_ETA_ERR_INVALID_TOTAL;
     if (!smart_eta__is_finite(start_time)) return SMART_ETA_ERR_INVALID_START_TIME;
-    smart_eta__init_state(e, total, start_time);
+    smart_eta__init_state(e, total, start_time, 0.0);
     return SMART_ETA_OK;
+}
+
+static inline smart_eta_status smart_eta_set_total(smart_eta_t *e, double total) {
+    if (!e) return SMART_ETA_ERR_NULL_PTR;
+    if (!smart_eta__is_finite(total) || total < 0.0) return SMART_ETA_ERR_INVALID_TOTAL;
+    double tot = smart_eta__norm_zero(total);
+    e->total = tot;
+    if (tot <= 0.0 || e->completed >= tot) {
+        e->is_stalled = false;
+        e->has_base = true;
+        e->base_eta = 0.0;
+        e->has_smooth_end = true;
+        e->smooth_t_end = e->last_t;
+        e->has_eta = true;
+        e->eta_seconds = 0.0;
+        return SMART_ETA_OK;
+    }
+    if (e->has_speed && e->estimated_speed > SMART_ETA_EPS) {
+        double eta = (tot - e->completed) / e->estimated_speed;
+        if (smart_eta__is_finite(eta)) {
+            e->has_base = true;
+            e->base_eta = eta;
+            e->has_smooth_end = true;
+            e->smooth_t_end = e->last_t + eta;
+            e->has_eta = true;
+            e->eta_seconds = eta;
+        }
+    }
+    return SMART_ETA_OK;
+}
+
+static inline void smart_eta_pause(smart_eta_t *e, double timestamp) {
+    if (!e || e->is_paused || !smart_eta__is_finite(timestamp)) return;
+    e->is_paused = true;
+    e->paused_at = timestamp >= e->last_t ? timestamp : e->last_t;
+}
+
+static inline void smart_eta_resume(smart_eta_t *e, double timestamp) {
+    if (!e || !e->is_paused || !smart_eta__is_finite(timestamp)) return;
+    double pause_dur = timestamp - e->paused_at;
+    if (pause_dur < 0.0) pause_dur = 0.0;
+    e->paused_total += pause_dur;
+    e->prev_t += pause_dur;
+    e->last_t += pause_dur;
+    e->last_active_t += pause_dur;
+    e->low_flow_t0 += pause_dur;
+    if (e->has_smooth_end) e->smooth_t_end += pause_dur;
+    e->is_paused = false;
+}
+
+static inline bool smart_eta_predict(const smart_eta_t *e, double timestamp, double *out_eta) {
+    if (!e) return false;
+    if (e->total <= 0.0 || e->completed >= e->total) {
+        if (out_eta) *out_eta = 0.0;
+        return true;
+    }
+    if (!e->has_eta) return false;
+    if (e->is_paused || !smart_eta__is_finite(timestamp)) {
+        if (out_eta) *out_eta = e->eta_seconds;
+        return true;
+    }
+    double dt_since = timestamp - e->last_t;
+    double eta = dt_since > 0.0 ? (e->eta_seconds - dt_since) : e->eta_seconds;
+    if (eta < 0.0) eta = 0.0;
+    if (out_eta) *out_eta = eta;
+    return true;
 }
 
 static inline double smart_eta__apply_display_smoothing(
@@ -283,7 +388,7 @@ static inline bool smart_eta_update(
     double *out_eta
 ) {
     if (!e) return false;
-    if (!smart_eta__is_finite(completed) || !smart_eta__is_finite(timestamp)) {
+    if (e->is_paused || !smart_eta__is_finite(completed) || !smart_eta__is_finite(timestamp)) {
         return smart_eta_eta_seconds(e, out_eta);
     }
 
@@ -295,7 +400,7 @@ static inline bool smart_eta_update(
         if (timestamp > e->last_t) e->last_t = timestamp;
         if (timestamp > e->prev_t) e->prev_t = timestamp;
         e->prev_c = c;
-        double el = e->last_t - e->start_time;
+        double el = e->last_t - e->start_time - e->paused_total;
         e->elapsed_seconds = el > 0.0 ? el : 0.0;
         e->is_stalled = false;
         e->has_smooth_end = true;
@@ -319,7 +424,7 @@ static inline bool smart_eta_update(
 
     if (e->min_update_interval > 0.0 && dt < e->min_update_interval && e->has_base) {
         e->last_t = timestamp;
-        double el = timestamp - e->start_time;
+        double el = timestamp - e->start_time - e->paused_total;
         e->elapsed_seconds = el > 0.0 ? el : 0.0;
         double fast_eta = e->base_eta - dt;
         if (fast_eta < 0.0) fast_eta = 0.0;
@@ -333,7 +438,8 @@ static inline bool smart_eta_update(
     e->last_t = timestamp;
     e->prev_t = timestamp;
     e->prev_c = c;
-    e->elapsed_seconds = timestamp - e->start_time;
+    double el_now = timestamp - e->start_time - e->paused_total;
+    e->elapsed_seconds = el_now > 0.0 ? el_now : 0.0;
     double remaining = e->total - c;
     if (remaining < 0.0) remaining = 0.0;
 
@@ -341,8 +447,10 @@ static inline bool smart_eta_update(
         return smart_eta_eta_seconds(e, out_eta);
     }
 
+    double work_done = c - e->initial;
+    if (work_done < 0.0) work_done = 0.0;
     double v_inst = dc / dt;
-    double v_cum = c > 0.0 ? (c / e->elapsed_seconds) : 0.0;
+    double v_cum = work_done > 0.0 ? (work_done / e->elapsed_seconds) : 0.0;
 
     /* Bias-corrected continuous-time multi-scale EMAs. */
     double df = exp(-dt / SMART_ETA_TAU_FAST);
@@ -366,7 +474,41 @@ static inline bool smart_eta_update(
         v_ref = v_cum > vm_raw ? v_cum : vm_raw;
         if (v_ref < SMART_ETA_EPS) v_ref = SMART_ETA_EPS;
     }
-    bool stalled = (dc <= 0.0) || (v_inst < 0.05 * v_ref);
+    bool raw_stalled = (dc <= 0.0) || (v_inst < 0.05 * v_ref);
+
+    if (raw_stalled && dc > 0.0) {
+        if (e->low_flow_dur == 0.0) {
+            e->low_flow_c0 = c - dc;
+            e->low_flow_t0 = timestamp - dt;
+            e->low_flow_v_ema = v_inst;
+            e->low_flow_v_var = 0.0;
+        } else {
+            double vi_s = v_inst > SMART_ETA_EPS ? v_inst : SMART_ETA_EPS;
+            double ve_s = e->low_flow_v_ema > SMART_ETA_EPS ? e->low_flow_v_ema : SMART_ETA_EPS;
+            double dv_lf = log(vi_s / ve_s);
+            double dv2 = dv_lf * dv_lf;
+            if (dv2 > 4.0) dv2 = 4.0;
+            e->low_flow_v_ema = 0.7 * e->low_flow_v_ema + 0.3 * v_inst;
+            e->low_flow_v_var = 0.7 * e->low_flow_v_var + 0.3 * dv2;
+        }
+        e->low_flow_dur += dt;
+        double lf_vol = sqrt(e->low_flow_v_var > 0.0 ? e->low_flow_v_var : 0.0);
+        if (e->low_flow_dur >= 5.0 && lf_vol <= 0.28) {
+            raw_stalled = false;
+            double span_t = timestamp - e->low_flow_t0;
+            if (span_t < dt) span_t = dt;
+            double v_avg = (c - e->low_flow_c0) / span_t;
+            double v_tier = v_avg > v_inst ? v_avg : v_inst;
+            e->v_active = v_tier;
+            if (e->act_den > e->low_flow_dur) e->act_den = e->low_flow_dur;
+            e->act_num = v_tier * e->act_den;
+            e->low_flow_dur = 0.0;
+        }
+    } else {
+        e->low_flow_dur = 0.0;
+    }
+
+    bool stalled = raw_stalled;
     e->is_stalled = stalled;
 
     double ds_ema = exp(-dt / 50.0);
@@ -376,21 +518,45 @@ static inline bool smart_eta_update(
     if (stalled) {
         e->stall_dur += dt;
     } else {
+        double gap = timestamp - e->last_active_t;
+        if (e->stall_dur > 0.0 && gap > dt * 1.5) {
+            e->burst_count += 1.0;
+            if (e->burst_count == 1.0) {
+                e->burst_interval_ema = gap;
+                e->burst_interval_var = 0.0;
+            } else {
+                double diff_g = gap - e->burst_interval_ema;
+                e->burst_interval_ema = 0.7 * e->burst_interval_ema + 0.3 * gap;
+                e->burst_interval_var = 0.7 * e->burst_interval_var + 0.3 * (diff_g * diff_g);
+            }
+        } else if (e->stall_dur == 0.0) {
+            e->burst_count = e->burst_count > 0.5 ? (e->burst_count - 0.5) : 0.0;
+        }
+
+        double b_ema_s = e->burst_interval_ema > SMART_ETA_EPS ? e->burst_interval_ema : SMART_ETA_EPS;
+        double cv_gap_act = sqrt(e->burst_interval_var > 0.0 ? e->burst_interval_var : 0.0) / b_ema_s;
+        bool chunked_confirmed = (e->burst_count >= 3.0) && (cv_gap_act < 0.65);
+
+        double eff_dt_act = (chunked_confirmed && e->stall_dur > 0.0) ? gap : dt;
+        e->last_active_t = timestamp;
         e->stall_dur = 0.0;
-        double da = exp(-dt / 25.0);
+
+        double da = exp(-eff_dt_act / 25.0);
         e->act_num = da * e->act_num + dc;
-        e->act_den = da * e->act_den + dt;
+        e->act_den = da * e->act_den + eff_dt_act;
         e->v_active = e->act_num / e->act_den;
 
         if (v_inst > SMART_ETA_EPS && vs_raw > SMART_ETA_EPS && v_cum > SMART_ETA_EPS) {
-            double dev = log(v_inst / vs_raw);
+            double v_obs = chunked_confirmed ? (dc / eff_dt_act) : v_inst;
+            if (v_obs < SMART_ETA_EPS) v_obs = SMART_ETA_EPS;
+            double dev = log(v_obs / vs_raw);
             double c_dec = exp(-dt / 60.0);
             double a_v = 1.0 - c_dec;
             double dev2 = dev * dev;
             if (dev2 > 4.0) dev2 = 4.0;
             e->vol_var = c_dec * e->vol_var + a_v * dev2;
 
-            double x_inst = log(v_inst);
+            double x_inst = log(v_obs);
             if (!e->has_x) {
                 e->mu_log = x_inst;
                 e->x_prev = x_inst;
@@ -407,13 +573,18 @@ static inline bool smart_eta_update(
                 e->n_act += 1.0;
             }
 
-            double diff_cum = smart_eta__clamp(log(v_inst / v_cum), -2.0, 2.0);
+            double diff_cum = smart_eta__clamp(log(v_obs / v_cum), -2.0, 2.0);
             double cp = c_dec * e->cusum_pos + (diff_cum - 0.15) * dt;
             double cn = c_dec * e->cusum_neg + (-diff_cum - 0.15) * dt;
             e->cusum_pos = cp > 0.0 ? cp : 0.0;
             e->cusum_neg = cn > 0.0 ? cn : 0.0;
         }
     }
+
+    double b_ema_s2 = e->burst_interval_ema > SMART_ETA_EPS ? e->burst_interval_ema : SMART_ETA_EPS;
+    double cv_gap = sqrt(e->burst_interval_var > 0.0 ? e->burst_interval_var : 0.0) / b_ema_s2;
+    double max_b_int = e->burst_interval_ema > 2.0 ? e->burst_interval_ema : 2.0;
+    bool is_chunked_mode = (e->burst_count >= 3.0) && (cv_gap < 0.65) && (e->stall_dur <= 1.5 * max_b_int);
 
     if (v_cum <= SMART_ETA_EPS) {
         e->has_smooth_end = false;
@@ -500,7 +671,7 @@ static inline bool smart_eta_update(
     v_pred *= exp(j_exp);
 
     double raw_eta;
-    if (stalled && e->v_active > SMART_ETA_EPS) {
+    if (stalled && e->v_active > SMART_ETA_EPS && !is_chunked_mode) {
         double den_s = e->stall_ema_den > SMART_ETA_EPS ? e->stall_ema_den : SMART_ETA_EPS;
         double stall_frac = e->stall_ema_num / den_s;
         double duty_f = 1.0 - SMART_ETA_STALL_DUTY_WEIGHT * stall_frac;
@@ -514,6 +685,12 @@ static inline bool smart_eta_update(
         e->has_speed = true;
         e->estimated_speed = v_eff;
         raw_eta = (remaining / v_eff) + rem_stall;
+    } else if (is_chunked_mode) {
+        double v_c = 0.5 * v_cum + 0.3 * v_slow + 0.2 * v_mid;
+        double v_chunk = v_c > floor_v ? v_c : floor_v;
+        e->has_speed = true;
+        e->estimated_speed = v_chunk;
+        raw_eta = remaining / v_chunk;
     } else {
         if (v_pred <= SMART_ETA_EPS) {
             e->has_smooth_end = false;
@@ -701,6 +878,7 @@ struct Options {
     std::optional<double> start_time{};
     double smoothness = 0.0;
     double min_update_interval = 0.0;
+    double initial = 0.0;
 };
 
 struct Snapshot {
@@ -739,6 +917,7 @@ public:
         c_opts.start_time = opts.start_time.value_or(0.0);
         c_opts.smoothness = opts.smoothness;
         c_opts.min_update_interval = opts.min_update_interval;
+        c_opts.initial = opts.initial;
         if (::smart_eta_init(&est.state_, total, &c_opts) != SMART_ETA_OK) {
             return std::nullopt;
         }
@@ -753,13 +932,37 @@ public:
         c_opts.start_time = opts.start_time.value_or(0.0);
         c_opts.smoothness = opts.smoothness;
         c_opts.min_update_interval = opts.min_update_interval;
+        c_opts.initial = opts.initial;
         throw_on_error(::smart_eta_init(&state_, total, &c_opts));
     }
 
     void reset(double total, std::optional<double> start_time = std::nullopt) {
         throw_on_error(try_reset(total, start_time));
     }
+
+    void set_total(double total) {
+        throw_on_error(try_set_total(total));
+    }
 #endif
+
+    [[nodiscard]] ::smart_eta_status try_set_total(double total) noexcept {
+        return ::smart_eta_set_total(&state_, total);
+    }
+
+    void pause() noexcept { ::smart_eta_pause(&state_, now_seconds()); }
+    void pause_at(double timestamp) noexcept { ::smart_eta_pause(&state_, timestamp); }
+    void resume() noexcept { ::smart_eta_resume(&state_, now_seconds()); }
+    void resume_at(double timestamp) noexcept { ::smart_eta_resume(&state_, timestamp); }
+    [[nodiscard]] bool is_paused() const noexcept { return state_.is_paused; }
+
+    [[nodiscard]] std::optional<double> predict() const noexcept {
+        return predict_at(now_seconds());
+    }
+
+    [[nodiscard]] std::optional<double> predict_at(double timestamp) const noexcept {
+        double out = 0.0;
+        return ::smart_eta_predict(&state_, timestamp, &out) ? std::optional<double>(out) : std::nullopt;
+    }
 
     [[nodiscard]] ::smart_eta_status try_reset(
         double total,

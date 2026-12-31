@@ -44,7 +44,8 @@ class SmartEta(
     total: Double,
     startTime: Double? = null,
     smoothness: Double = 0.0,
-    minUpdateInterval: Double = 0.0
+    minUpdateInterval: Double = 0.0,
+    initial: Double = 0.0
 ) {
     /** Configured UI display smoothing in `[0.0, 1.0]`. */
     val smoothness: Double
@@ -97,15 +98,22 @@ class SmartEta(
             return if (d.isInfinite()) null else d
         }
 
+    /** Whether the estimator is currently paused. */
+    val isPaused: Boolean
+        get() = !pausedAt.isNaN()
+
     private var _etaSeconds: Double = Double.NaN
     private var _estimatedSpeed: Double = Double.NaN
 
     private var originMark = TimeSource.Monotonic.markNow()
+    private var initial: Double = 0.0
     private var startTime: Double = 0.0
     private var prevT: Double = 0.0
     private var prevC: Double = 0.0
     private var lastT: Double = 0.0
     private var baseEta: Double = Double.NaN
+    private var pausedAt: Double = Double.NaN
+    private var pausedTotal: Double = 0.0
 
     private var numF: Double = 0.0
     private var denF: Double = 0.0
@@ -134,6 +142,17 @@ class SmartEta(
 
     private var smoothTEnd: Double = Double.NaN
 
+    private var lastActiveT: Double = 0.0
+    private var burstCount: Double = 0.0
+    private var burstIntervalEma: Double = 0.0
+    private var burstIntervalVar: Double = 0.0
+
+    private var lowFlowDur: Double = 0.0
+    private var lowFlowC0: Double = 0.0
+    private var lowFlowT0: Double = 0.0
+    private var lowFlowVEma: Double = 0.0
+    private var lowFlowVVar: Double = 0.0
+
     init {
         require(total.isFinite() && total >= 0.0) { "total must be finite and >= 0" }
         require(startTime == null || startTime.isFinite()) { "startTime must be finite" }
@@ -141,34 +160,41 @@ class SmartEta(
         require(minUpdateInterval.isFinite() && minUpdateInterval >= 0.0) {
             "minUpdateInterval must be finite and >= 0"
         }
+        require(initial.isFinite() && initial >= 0.0) { "initial must be finite and >= 0" }
 
         this.smoothness = normalizeZero(smoothness.coerceIn(0.0, 1.0))
         this.minUpdateInterval = normalizeZero(minUpdateInterval)
-        initState(total, startTime ?: 0.0)
+        initState(total, startTime ?: 0.0, initial)
     }
 
     /**
      * Atomically reset for a new task, preserving [smoothness] and [minUpdateInterval].
      * Throws [IllegalArgumentException] without mutating state if arguments are invalid.
      */
-    fun reset(total: Double = this.total, startTime: Double? = null) {
+    fun reset(total: Double = this.total, startTime: Double? = null, initial: Double = 0.0) {
         require(total.isFinite() && total >= 0.0) { "total must be finite and >= 0" }
         require(startTime == null || startTime.isFinite()) { "startTime must be finite" }
-        initState(total, startTime ?: 0.0)
+        require(initial.isFinite() && initial >= 0.0) { "initial must be finite and >= 0" }
+        initState(total, startTime ?: 0.0, initial)
     }
 
-    private fun initState(total: Double, startTime: Double) {
+    private fun initState(total: Double, startTime: Double, initial: Double) {
         val tot = normalizeZero(total)
         val st = normalizeZero(startTime)
+        val initC = normalizeZero(initial)
 
         this.originMark = TimeSource.Monotonic.markNow()
         this.total = tot
+        this.initial = initC
         this.startTime = st
         this.prevT = st
-        this.prevC = 0.0
+        this.prevC = initC
         this.lastT = st
+        this.pausedAt = Double.NaN
+        this.pausedTotal = 0.0
 
-        val initEta = if (tot <= 0.0) 0.0 else Double.NaN
+        val finished = tot <= 0.0 || initC >= tot
+        val initEta = if (finished) 0.0 else Double.NaN
         this.baseEta = initEta
         this._etaSeconds = initEta
 
@@ -189,11 +215,79 @@ class SmartEta(
 
         this.stallDur = 0.0; this.stallEmaNum = 0.0; this.stallEmaDen = 0.0
         this.isStalled = false
-        this.smoothTEnd = Double.NaN
+        this.smoothTEnd = if (finished) st else Double.NaN
 
-        this.completed = 0.0
+        this.lastActiveT = st
+        this.burstCount = 0.0
+        this.burstIntervalEma = 0.0
+        this.burstIntervalVar = 0.0
+
+        this.lowFlowDur = 0.0
+        this.lowFlowC0 = initC
+        this.lowFlowT0 = st
+        this.lowFlowVEma = 0.0
+        this.lowFlowVVar = 0.0
+
+        this.completed = initC
         this.elapsedSeconds = 0.0
         this._estimatedSpeed = Double.NaN
+    }
+
+    /** Dynamically update [total] mid-run without resetting learned speed. */
+    fun setTotal(total: Double): Double? {
+        require(total.isFinite() && total >= 0.0) { "total must be finite and >= 0" }
+        val tot = normalizeZero(total)
+        this.total = tot
+
+        if (tot <= 0.0 || completed >= tot) {
+            isStalled = false
+            baseEta = 0.0
+            smoothTEnd = lastT
+            _etaSeconds = 0.0
+            return 0.0
+        }
+
+        if (!_estimatedSpeed.isNaN() && _estimatedSpeed > EPS) {
+            val eta = (tot - completed) / _estimatedSpeed
+            if (eta.isFinite()) {
+                baseEta = eta
+                smoothTEnd = lastT + eta
+                _etaSeconds = eta
+                return eta
+            }
+        }
+        return etaSeconds
+    }
+
+    fun pause(timestamp: Double? = null) {
+        if (!pausedAt.isNaN()) return
+        val t = timestamp ?: nowSeconds()
+        if (!t.isFinite()) return
+        pausedAt = if (t >= lastT) t else lastT
+    }
+
+    fun resume(timestamp: Double? = null) {
+        if (pausedAt.isNaN()) return
+        val t = timestamp ?: nowSeconds()
+        if (!t.isFinite()) return
+        val pauseDur = max(t - pausedAt, 0.0)
+        pausedTotal += pauseDur
+        prevT += pauseDur
+        lastT += pauseDur
+        lastActiveT += pauseDur
+        lowFlowT0 += pauseDur
+        if (!smoothTEnd.isNaN()) smoothTEnd += pauseDur
+        pausedAt = Double.NaN
+    }
+
+    fun predict(timestamp: Double? = null): Double? {
+        if (isFinished) return 0.0
+        if (_etaSeconds.isNaN()) return null
+        if (!pausedAt.isNaN()) return _etaSeconds
+        val t = timestamp ?: nowSeconds()
+        if (!t.isFinite()) return _etaSeconds
+        val dtSince = t - lastT
+        return if (dtSince <= 0.0) _etaSeconds else max(_etaSeconds - dtSince, 0.0)
     }
 
     private fun nowSeconds(): Double =
@@ -225,6 +319,7 @@ class SmartEta(
      * Non-finite inputs (`NaN` / `Infinity`) are safely ignored without corrupting state.
      */
     fun update(completed: Double, timestamp: Double? = null): Double? {
+        if (!pausedAt.isNaN()) return etaSeconds
         val t = timestamp ?: nowSeconds()
         if (!completed.isFinite() || !t.isFinite()) return etaSeconds
 
@@ -235,7 +330,7 @@ class SmartEta(
             if (t > lastT) lastT = t
             if (t > prevT) prevT = t
             prevC = c
-            elapsedSeconds = max(lastT - startTime, 0.0)
+            elapsedSeconds = max(lastT - startTime - pausedTotal, 0.0)
             isStalled = false
             smoothTEnd = lastT
             baseEta = 0.0
@@ -250,7 +345,7 @@ class SmartEta(
 
         if (minUpdateInterval > 0.0 && dt < minUpdateInterval && !baseEta.isNaN()) {
             lastT = t
-            elapsedSeconds = max(t - startTime, 0.0)
+            elapsedSeconds = max(t - startTime - pausedTotal, 0.0)
             val fastEta = max(baseEta - dt, 0.0)
             _etaSeconds = fastEta
             return fastEta
@@ -260,13 +355,14 @@ class SmartEta(
         lastT = t
         prevT = t
         prevC = c
-        elapsedSeconds = t - startTime
+        elapsedSeconds = max(t - startTime - pausedTotal, 0.0)
         val rem = max(total - c, 0.0)
 
         if (elapsedSeconds <= 0.0) return etaSeconds
 
+        val workDone = max(c - initial, 0.0)
         val vInst = dc / dt
-        val vCum = if (c > 0.0) c / elapsedSeconds else 0.0
+        val vCum = if (workDone > 0.0) workDone / elapsedSeconds else 0.0
 
         // Bias-corrected continuous-time multi-scale EMAs.
         val df = exp(-dt / TAU_FAST)
@@ -286,7 +382,33 @@ class SmartEta(
 
         // Detect temporary stall / disconnect.
         val vRef = if (vActive > EPS) vActive else max(max(vCum, vmRaw), EPS)
-        val stalled = dc <= 0.0 || vInst < 0.05 * vRef
+        var rawStalled = dc <= 0.0 || vInst < 0.05 * vRef
+
+        if (rawStalled && dc > 0.0) {
+            if (lowFlowDur == 0.0) {
+                lowFlowC0 = c - dc
+                lowFlowT0 = t - dt
+                lowFlowVEma = vInst
+                lowFlowVVar = 0.0
+            } else {
+                val dvLf = ln(max(vInst, EPS) / max(lowFlowVEma, EPS))
+                lowFlowVEma = 0.7 * lowFlowVEma + 0.3 * vInst
+                lowFlowVVar = 0.7 * lowFlowVVar + 0.3 * min(dvLf * dvLf, 4.0)
+            }
+            lowFlowDur += dt
+            if (lowFlowDur >= 5.0 && sqrt(max(lowFlowVVar, 0.0)) <= 0.28) {
+                rawStalled = false
+                val vTier = max((c - lowFlowC0) / max(t - lowFlowT0, dt), vInst)
+                vActive = vTier
+                actDen = min(actDen, lowFlowDur)
+                actNum = vTier * actDen
+                lowFlowDur = 0.0
+            }
+        } else {
+            lowFlowDur = 0.0
+        }
+
+        val stalled = rawStalled
         isStalled = stalled
 
         val dsEma = exp(-dt / 50.0)
@@ -296,19 +418,41 @@ class SmartEta(
         if (stalled) {
             stallDur += dt
         } else {
+            val gap = t - lastActiveT
+            if (stallDur > 0.0 && gap > dt * 1.5) {
+                burstCount += 1.0
+                if (burstCount == 1.0) {
+                    burstIntervalEma = gap
+                    burstIntervalVar = 0.0
+                } else {
+                    val diffG = gap - burstIntervalEma
+                    burstIntervalEma = 0.7 * burstIntervalEma + 0.3 * gap
+                    burstIntervalVar = 0.7 * burstIntervalVar + 0.3 * (diffG * diffG)
+                }
+            } else if (stallDur == 0.0) {
+                burstCount = max(0.0, burstCount - 0.5)
+            }
+
+            val cvGapAct = sqrt(max(burstIntervalVar, 0.0)) / max(burstIntervalEma, EPS)
+            val chunkedConfirmed = burstCount >= 3.0 && cvGapAct < 0.65
+
+            val effDtAct = if (chunkedConfirmed && stallDur > 0.0) gap else dt
+            lastActiveT = t
             stallDur = 0.0
-            val da = exp(-dt / 25.0)
+
+            val da = exp(-effDtAct / 25.0)
             actNum = da * actNum + dc
-            actDen = da * actDen + dt
+            actDen = da * actDen + effDtAct
             vActive = actNum / actDen
 
             if (vInst > EPS && vsRaw > EPS && vCum > EPS) {
-                val dev = ln(vInst / vsRaw)
+                val vObs = max(if (chunkedConfirmed) dc / effDtAct else vInst, EPS)
+                val dev = ln(vObs / vsRaw)
                 val cDec = exp(-dt / 60.0)
                 val aV = 1.0 - cDec
                 volVar = cDec * volVar + aV * min(dev * dev, 4.0)
 
-                val xInst = ln(vInst)
+                val xInst = ln(vObs)
                 if (xPrev.isNaN()) {
                     muLog = xInst
                     xPrev = xInst
@@ -322,11 +466,16 @@ class SmartEta(
                     nAct += 1.0
                 }
 
-                val diffCum = ln(vInst / vCum).coerceIn(-2.0, 2.0)
+                val diffCum = ln(vObs / vCum).coerceIn(-2.0, 2.0)
                 cusumPos = max(0.0, cDec * cusumPos + (diffCum - 0.15) * dt)
                 cusumNeg = max(0.0, cDec * cusumNeg + (-diffCum - 0.15) * dt)
             }
         }
+
+        val cvGap = sqrt(max(burstIntervalVar, 0.0)) / max(burstIntervalEma, EPS)
+        val isChunkedMode = burstCount >= 3.0 &&
+            cvGap < 0.65 &&
+            stallDur <= 1.5 * max(burstIntervalEma, 2.0)
 
         if (vCum <= EPS) {
             smoothTEnd = Double.NaN
@@ -399,13 +548,17 @@ class SmartEta(
         vPred *= exp(min(JENSEN_BOOST * volVar, 0.30))
 
         val rawEta: Double
-        if (stalled && vActive > EPS) {
+        if (stalled && vActive > EPS && !isChunkedMode) {
             val stallFrac = stallEmaNum / max(stallEmaDen, EPS)
             val vActEff = vActive * max(1.0 - STALL_DUTY_WEIGHT * stallFrac, 0.20)
             val vEff = max(0.5 * vPred + 0.5 * vActEff, floorV)
             val remStall = (STALL_ALPHA + stallDur) / max(STALL_BETA - 1.0, 0.25)
             _estimatedSpeed = vEff
             rawEta = (rem / vEff) + remStall
+        } else if (isChunkedMode) {
+            val vChunk = max(0.5 * vCum + 0.3 * vSlow + 0.2 * vMid, floorV)
+            _estimatedSpeed = vChunk
+            rawEta = rem / vChunk
         } else {
             if (vPred <= EPS) {
                 smoothTEnd = Double.NaN

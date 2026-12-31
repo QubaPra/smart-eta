@@ -1,9 +1,9 @@
 """Standalone, zero-dependency intelligent progress & ETA estimator (SmartETA).
 
 Pure Python standard library (``math``, ``time``, ``dataclasses``, ``typing``),
-compatible with Python 3.8+, O(1) memory, ~4 us per update (~0.1 us with
-``min_update_interval > 0``), and designed for 1:1 cross-language parity (TypeScript,
-Rust, Go, C#).
+compatible with Python 3.8+, O(1) memory, ~4.5 us per update (~0.1 us with
+``min_update_interval > 0``), and designed for 1:1 cross-language parity across
+Python, TypeScript, Rust, C#, Go, C99/C++17, Java, and Kotlin.
 """
 
 from __future__ import annotations
@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from typing import Optional
 
 _EPS = 1e-9
+_UNSET = object()
+_MAX_FORMATTABLE_SECS = 9_007_199_254_740_992.0  # 2^53
 _exp = math.exp
 _floor = math.floor
 _isfinite = math.isfinite
@@ -26,36 +28,41 @@ class ETASnapshot:
     """Immutable snapshot of current progress and ETA estimates."""
 
     completed: float
-    total: float
-    remaining: float
-    progress: float
+    total: Optional[float]
+    remaining: Optional[float]
+    progress: Optional[float]
     elapsed_seconds: float
     eta_seconds: Optional[float]
     speed: Optional[float]
     is_stalled: bool
     is_finished: bool
     eta_formatted: str
+    is_paused: bool = False
 
 
 class SmartETA:
     """Intelligent, unit-agnostic ETA and speed estimator for progress bars & downloads.
 
     Works with any monotonic work units (bytes downloaded, bytes copied/compressed,
-    frames rendered, files compiled). Requires zero third-party dependencies.
+    frames rendered, ML steps, DB rows). Requires zero third-party dependencies.
 
     Args:
-        total: Total work units (e.g., file size in bytes). Must be finite and >= 0.
+        total: Total work units (e.g., file size in bytes), or ``None`` if unknown.
+            When provided, must be finite and >= 0.
         start_time: Optional monotonic start timestamp (seconds). Defaults to ``time.monotonic()``.
         smoothness: Optional UI display smoothing in ``[0.0, 1.0]``.
-            ``0.0`` (default) gives maximum raw accuracy. Higher values (e.g. ``0.3`` to ``0.7``)
+            ``0.0`` (default) gives maximum raw accuracy. Higher values (e.g. ``0.3`` to ``0.6``)
             gently damp sudden jumps in the displayed ETA without adding steady-state lag.
         min_update_interval: Optional minimum interval (seconds) between full recalculations
             (e.g. ``0.05`` when calling ``update()`` inside a tight chunk loop). ``0.0`` updates
             on every call.
+        initial: Optional starting completed work offset (e.g. resuming a download at 6 GB
+            or an ML checkpoint at epoch 50). Must be finite and >= 0.
     """
 
     __slots__ = (
         "total",
+        "initial",
         "smoothness",
         "min_update_interval",
         "completed",
@@ -67,6 +74,8 @@ class SmartETA:
         "_prev_c",
         "_last_t",
         "_base_eta",
+        "_paused_at",
+        "_paused_total",
         "_num_f",
         "_den_f",
         "_num_m",
@@ -89,10 +98,18 @@ class SmartETA:
         "_stall_ema_den",
         "_is_stalled",
         "_smooth_t_end",
+        "_last_active_t",
+        "_burst_count",
+        "_burst_interval_ema",
+        "_burst_interval_var",
+        "_low_flow_dur",
+        "_low_flow_c0",
+        "_low_flow_t0",
+        "_low_flow_v_ema",
+        "_low_flow_v_var",
     )
 
-    # Tuned on real-world multi-network traces + synthetic fiber/CDN and verified
-    # blind across 1,333 real traces (8 global networks) + 109 local hardware tasks.
+    # Empirically tuned constants (exact 1:1 parity across all 8 language ports).
     _TAU_FAST = 0.8093
     _TAU_MID = 21.8106
     _TAU_SLOW = 45.0000
@@ -115,11 +132,12 @@ class SmartETA:
 
     def __init__(
         self,
-        total: float,
+        total: Optional[float],
         start_time: Optional[float] = None,
         *,
         smoothness: float = 0.0,
         min_update_interval: float = 0.0,
+        initial: float = 0.0,
     ) -> None:
         sm = float(smoothness)
         mui = float(min_update_interval)
@@ -128,38 +146,57 @@ class SmartETA:
         if not _isfinite(mui) or mui < 0.0:
             raise ValueError("min_update_interval must be finite and >= 0")
 
-        self.smoothness = min(max(sm, 0.0), 1.0)
-        self.min_update_interval = mui
-        self.total = 0.0
-        self.reset(total=total, start_time=start_time)
+        self.smoothness = 0.0 if sm <= 0.0 else (1.0 if sm >= 1.0 else sm)
+        self.min_update_interval = 0.0 if mui == 0.0 else mui
+        self.total: Optional[float] = None
+        self.initial: float = 0.0
+        self.reset(total=total, start_time=start_time, initial=initial)
 
     def reset(
         self,
-        total: Optional[float] = None,
+        total: object = _UNSET,
         start_time: Optional[float] = None,
+        *,
+        initial: float = 0.0,
     ) -> None:
-        """Initialize or reset estimator state for a new task (preserves smoothness & interval)."""
-        tot = self.total if total is None else float(total)
-        if not _isfinite(tot) or tot < 0.0:
-            raise ValueError("total must be finite and >= 0")
+        """Atomically reset all internal state for a new transfer/task."""
+        raw_total = self.total if total is _UNSET else total
+        if raw_total is not None:
+            tot = float(raw_total)  # type: ignore[arg-type]
+            if not _isfinite(tot) or tot < 0.0:
+                raise ValueError("total must be finite and >= 0")
+            tot = 0.0 if tot == 0.0 else tot
+        else:
+            tot = None
+
+        init_c = float(initial)
+        if not _isfinite(init_c) or init_c < 0.0:
+            raise ValueError("initial must be finite and >= 0")
+        init_c = 0.0 if init_c == 0.0 else init_c
 
         t0 = time.monotonic() if start_time is None else float(start_time)
         if not _isfinite(t0):
             raise ValueError("start_time must be finite")
+        t0 = 0.0 if t0 == 0.0 else t0
+
+        finished_on_start = tot is not None and (tot <= 0.0 or init_c >= tot)
+        init_eta: Optional[float] = 0.0 if finished_on_start else None
 
         self.total = tot
+        self.initial = init_c
         self._start_time = t0
         self._prev_t = t0
-        self._prev_c = 0.0
+        self._prev_c = init_c
         self._last_t = t0
-        self._base_eta: Optional[float] = 0.0 if tot == 0.0 else None
+        self._base_eta: Optional[float] = init_eta
+        self._paused_at: Optional[float] = None
+        self._paused_total: float = 0.0
 
         self._num_f = self._den_f = 0.0
         self._num_m = self._den_m = 0.0
         self._num_s = self._den_s = 0.0
 
-        self._act_num = self._act_den = 0.0
-        self._v_active = 0.0
+        self._act_num = self._act_den = self._v_active = 0.0
 
         self._vol_var = 0.04
         self._mu_log = 0.0
@@ -168,93 +205,155 @@ class SmartETA:
         self._var1 = 0.05
         self._n_act = 0.0
 
-        self._cusum_pos = 0.0
-        self._cusum_neg = 0.0
+        self._cusum_pos = self._cusum_neg = 0.0
 
-        self._stall_dur = 0.0
-        self._stall_ema_num = 0.0
-        self._stall_ema_den = 0.0
+        self._stall_dur = self._stall_ema_num = self._stall_ema_den = 0.0
         self._is_stalled = False
-        self._smooth_t_end: Optional[float] = None
+        self._smooth_t_end: Optional[float] = t0 if finished_on_start else None
 
-        self.completed = 0.0
+        self._last_active_t = t0
+        self._burst_count = 0.0
+        self._burst_interval_ema = 0.0
+        self._burst_interval_var = 0.0
+
+        self._low_flow_dur = 0.0
+        self._low_flow_c0 = init_c
+        self._low_flow_t0 = t0
+        self._low_flow_v_ema = 0.0
+        self._low_flow_v_var = 0.0
+
+        self.completed = init_c
         self.elapsed = 0.0
         self.estimated_speed: Optional[float] = None
-        self.eta_seconds: Optional[float] = 0.0 if tot == 0.0 else None
+        self.eta_seconds: Optional[float] = init_eta
+
+    def set_total(self, total: Optional[float]) -> Optional[float]:
+        """Dynamically update total work units mid-run without resetting learned speed."""
+        if total is None:
+            self.total = None
+            self._base_eta = None
+            self._smooth_t_end = None
+            self.eta_seconds = None
+            return None
+
+        tot = float(total)
+        if not _isfinite(tot) or tot < 0.0:
+            raise ValueError("total must be finite and >= 0")
+        tot = 0.0 if tot == 0.0 else tot
+        self.total = tot
+
+        if tot <= 0.0 or self.completed >= tot:
+            self._is_stalled = False
+            self._base_eta = 0.0
+            self._smooth_t_end = self._last_t
+            self.eta_seconds = 0.0
+            return 0.0
+
+        if self.estimated_speed is not None and self.estimated_speed > _EPS:
+            rem = tot - self.completed
+            eta = rem / self.estimated_speed
+            if _isfinite(eta):
+                self._base_eta = eta
+                self._smooth_t_end = self._last_t + eta
+                self.eta_seconds = eta
+                return eta
+        return self.eta_seconds
+
+    def pause(self, timestamp: Optional[float] = None) -> None:
+        """Pause elapsed time & speed tracking (e.g., user pause, sleep, ML validation)."""
+        if self._paused_at is not None:
+            return
+        t = time.monotonic() if timestamp is None else float(timestamp)
+        if not _isfinite(t):
+            return
+        self._paused_at = t if t >= self._last_t else self._last_t
+
+    def resume(self, timestamp: Optional[float] = None) -> None:
+        """Resume tracking after ``pause()``, excluding paused duration from EMAs & elapsed."""
+        if self._paused_at is None:
+            return
+        t = time.monotonic() if timestamp is None else float(timestamp)
+        if not _isfinite(t):
+            return
+        pause_dur = t - self._paused_at
+        if pause_dur < 0.0:
+            pause_dur = 0.0
+        self._paused_total += pause_dur
+        self._prev_t += pause_dur
+        self._last_t += pause_dur
+        self._last_active_t += pause_dur
+        self._low_flow_t0 += pause_dur
+        if self._smooth_t_end is not None:
+            self._smooth_t_end += pause_dur
+        self._paused_at = None
 
     @property
-    def remaining(self) -> float:
-        """Remaining work units (>= 0.0)."""
-        return max(self.total - self.completed, 0.0)
+    def is_paused(self) -> bool:
+        """Whether the estimator is currently paused."""
+        return self._paused_at is not None
 
-    @property
-    def progress(self) -> float:
-        """Completion fraction in ``[0.0, 1.0]``."""
-        if self.total <= 0.0:
-            return 1.0
-        return min(max(self.completed / self.total, 0.0), 1.0)
+    def predict(self, timestamp: Optional[float] = None) -> Optional[float]:
+        """Side-effect-free ETA countdown for high-frequency UI rendering (e.g., 60 Hz).
 
-    @property
-    def is_stalled(self) -> bool:
-        """Whether the transfer/task is currently stalled (near-zero throughput)."""
-        return self._is_stalled
-
-    @property
-    def is_finished(self) -> bool:
-        """Whether completed work has reached total work."""
-        return self.total <= 0.0 or self.completed >= self.total
-
-    def __repr__(self) -> str:
-        return (
-            f"SmartETA(completed={self.completed:.1f}, total={self.total:.1f}, "
-            f"progress={self.progress * 100.0:.1f}%, eta={self.format_eta()})"
-        )
-
-    def advance(self, delta: float, timestamp: Optional[float] = None) -> Optional[float]:
-        """Increment completed units by ``delta`` and return estimated remaining seconds."""
-        d = float(delta)
-        if not _isfinite(d):
+        Does not mutate internal state or trigger stall detection between discrete updates.
+        """
+        if self.is_finished:
+            return 0.0
+        if self.eta_seconds is None:
+            return None
+        if self._paused_at is not None:
             return self.eta_seconds
-        return self.update(self.completed + max(d, 0.0), timestamp=timestamp)
+        t = time.monotonic() if timestamp is None else float(timestamp)
+        if not _isfinite(t):
+            return self.eta_seconds
+        dt_since = t - self._last_t
+        if dt_since <= 0.0:
+            return self.eta_seconds
+        out = self.eta_seconds - dt_since
+        return out if out > 0.0 else 0.0
 
-    def _apply_display_smoothing(self, raw_eta: float, timestamp: float, dt: float) -> float:
-        """Smooth predicted finish timestamp ``T_end = t + eta`` (zero steady-state lag)."""
+    def _apply_display_smoothing(self, raw_eta: float, t: float, dt: float) -> float:
         if self.smoothness <= 0.0:
             return raw_eta
-        t_end_raw = timestamp + raw_eta
+        t_end_raw = t + raw_eta
         if self._smooth_t_end is None:
-            self._smooth_t_end = max(t_end_raw, timestamp)
+            self._smooth_t_end = t_end_raw if t_end_raw > t else t
             return raw_eta
         tau_disp = 0.5 + 11.5 * (self.smoothness * self.smoothness)
         alpha = 1.0 - _exp(-dt / tau_disp)
-        self._smooth_t_end = max((1.0 - alpha) * self._smooth_t_end + alpha * t_end_raw, timestamp)
-        return self._smooth_t_end - timestamp
+        blended = (1.0 - alpha) * self._smooth_t_end + alpha * t_end_raw
+        next_end = blended if blended > t else t
+        self._smooth_t_end = next_end
+        return next_end - t
 
     def update(self, completed: float, timestamp: Optional[float] = None) -> Optional[float]:
-        """Update with latest cumulative completed units and return estimated remaining seconds.
-
-        Non-finite inputs (``NaN`` / ``inf``) are safely ignored without poisoning state.
-        """
-        t = time.monotonic() if timestamp is None else float(timestamp)
-        raw_c = float(completed)
-        if not (_isfinite(t) and _isfinite(raw_c)):
+        """Update with cumulative completed units and return estimated remaining seconds."""
+        if self._paused_at is not None:
             return self.eta_seconds
 
-        c = max(raw_c, self.completed)
+        t = time.monotonic() if timestamp is None else float(timestamp)
+        comp = float(completed)
+        if not _isfinite(comp) or not _isfinite(t):
+            return self.eta_seconds
+
+        c = comp if comp > self.completed else self.completed
+        c = 0.0 if c == 0.0 else c
         self.completed = c
 
-        if self.total <= 0.0 or c >= self.total:
-            self._last_t = max(t, self._last_t)
-            self._prev_t = max(t, self._prev_t)
+        if self.total is not None and (self.total <= 0.0 or c >= self.total):
+            if t > self._last_t:
+                self._last_t = t
+            if t > self._prev_t:
+                self._prev_t = t
             self._prev_c = c
-            self.elapsed = max(self._last_t - self._start_time, 0.0)
+            el = self._last_t - self._start_time - self._paused_total
+            self.elapsed = el if el > 0.0 else 0.0
             self._is_stalled = False
             self._smooth_t_end = self._last_t
             self._base_eta = 0.0
             self.eta_seconds = 0.0
             return 0.0
 
-        # Ignore duplicate or backward timestamps cleanly
         if t <= self._last_t:
             return self.eta_seconds
 
@@ -262,25 +361,32 @@ class SmartETA:
         if dt <= 0.0:
             return self.eta_seconds
 
-        # Fast path for tight chunk loops when min_update_interval > 0
         if self.min_update_interval > 0.0 and dt < self.min_update_interval and self._base_eta is not None:
             self._last_t = t
-            self.elapsed = max(t - self._start_time, 0.0)
-            self.eta_seconds = max(self._base_eta - dt, 0.0)
-            return self.eta_seconds
+            el = t - self._start_time - self._paused_total
+            self.elapsed = el if el > 0.0 else 0.0
+            fast_eta = self._base_eta - dt
+            if fast_eta < 0.0:
+                fast_eta = 0.0
+            self.eta_seconds = fast_eta
+            return fast_eta
 
         dc = c - self._prev_c
         self._last_t = t
         self._prev_t = t
         self._prev_c = c
-        self.elapsed = t - self._start_time
-        remaining = max(self.total - c, 0.0)
+        elapsed = t - self._start_time - self._paused_total
+        self.elapsed = elapsed if elapsed > 0.0 else 0.0
 
         if self.elapsed <= 0.0:
             return self.eta_seconds
 
+        work_done = c - self.initial
+        if work_done < 0.0:
+            work_done = 0.0
+
         v_inst = dc / dt
-        v_cum = c / self.elapsed if c > 0.0 else 0.0
+        v_cum = work_done / self.elapsed if work_done > 0.0 else 0.0
 
         # Bias-corrected continuous-time multi-scale EMAs
         df = _exp(-dt / self._TAU_FAST)
@@ -300,7 +406,31 @@ class SmartETA:
 
         # Detect temporary stall / disconnect
         v_ref = self._v_active if self._v_active > _EPS else max(v_cum, vm_raw, _EPS)
-        stalled = (dc <= 0.0) or (v_inst < 0.05 * v_ref)
+        raw_stalled = dc <= 0.0 or v_inst < 0.05 * v_ref
+
+        # Unstick false stall on steady lower-speed active tier (e.g., USB flash after RAM cache)
+        if raw_stalled and dc > 0.0:
+            if self._low_flow_dur == 0.0:
+                self._low_flow_c0 = c - dc
+                self._low_flow_t0 = t - dt
+                self._low_flow_v_ema = v_inst
+                self._low_flow_v_var = 0.0
+            else:
+                dv_lf = _log(max(v_inst, _EPS) / max(self._low_flow_v_ema, _EPS))
+                self._low_flow_v_ema = 0.7 * self._low_flow_v_ema + 0.3 * v_inst
+                self._low_flow_v_var = 0.7 * self._low_flow_v_var + 0.3 * min(dv_lf * dv_lf, 4.0)
+            self._low_flow_dur += dt
+            if self._low_flow_dur >= 5.0 and _sqrt(max(self._low_flow_v_var, 0.0)) <= 0.28:
+                raw_stalled = False
+                v_tier = max((c - self._low_flow_c0) / max(t - self._low_flow_t0, dt), v_inst)
+                self._v_active = v_tier
+                self._act_den = min(self._act_den, self._low_flow_dur)
+                self._act_num = v_tier * self._act_den
+                self._low_flow_dur = 0.0
+        else:
+            self._low_flow_dur = 0.0
+
+        stalled = raw_stalled
         self._is_stalled = stalled
 
         ds_ema = _exp(-dt / 50.0)
@@ -310,19 +440,40 @@ class SmartETA:
         if stalled:
             self._stall_dur += dt
         else:
+            gap = t - self._last_active_t
+            if self._stall_dur > 0.0 and gap > dt * 1.5:
+                self._burst_count += 1.0
+                if self._burst_count == 1.0:
+                    self._burst_interval_ema = gap
+                    self._burst_interval_var = 0.0
+                else:
+                    diff_g = gap - self._burst_interval_ema
+                    self._burst_interval_ema = 0.7 * self._burst_interval_ema + 0.3 * gap
+                    self._burst_interval_var = 0.7 * self._burst_interval_var + 0.3 * (diff_g * diff_g)
+            elif self._stall_dur == 0.0:
+                self._burst_count = max(0.0, self._burst_count - 0.5)
+
+            cv_gap = _sqrt(max(self._burst_interval_var, 0.0)) / max(self._burst_interval_ema, _EPS)
+            chunked_confirmed = self._burst_count >= 3.0 and cv_gap < 0.65
+
+            eff_dt_act = gap if (chunked_confirmed and self._stall_dur > 0.0) else dt
+            self._last_active_t = t
             self._stall_dur = 0.0
-            da = _exp(-dt / 25.0)
+
+            da = _exp(-eff_dt_act / 25.0)
             self._act_num = da * self._act_num + dc
-            self._act_den = da * self._act_den + dt
+            self._act_den = da * self._act_den + eff_dt_act
             self._v_active = self._act_num / self._act_den
 
             if v_inst > _EPS and vs_raw > _EPS and v_cum > _EPS:
-                dev = _log(v_inst / vs_raw)
+                v_obs = (dc / eff_dt_act) if chunked_confirmed else v_inst
+                v_obs_safe = v_obs if v_obs > _EPS else _EPS
+                dev = _log(v_obs_safe / vs_raw)
                 c_dec = _exp(-dt / 60.0)
                 a_v = 1.0 - c_dec
                 self._vol_var = c_dec * self._vol_var + a_v * min(dev * dev, 4.0)
 
-                x_inst = _log(v_inst)
+                x_inst = _log(v_obs_safe)
                 if self._x_prev is None:
                     self._mu_log = x_inst
                     self._x_prev = x_inst
@@ -335,9 +486,16 @@ class SmartETA:
                     self._x_prev = x_inst
                     self._n_act += 1.0
 
-                diff_cum = max(min(_log(v_inst / v_cum), 2.0), -2.0)
+                diff_cum = max(min(_log(v_obs_safe / v_cum), 2.0), -2.0)
                 self._cusum_pos = max(0.0, c_dec * self._cusum_pos + (diff_cum - 0.15) * dt)
                 self._cusum_neg = max(0.0, c_dec * self._cusum_neg + (-diff_cum - 0.15) * dt)
+
+        cv_gap = _sqrt(max(self._burst_interval_var, 0.0)) / max(self._burst_interval_ema, _EPS)
+        is_chunked_mode = (
+            self._burst_count >= 3.0
+            and cv_gap < 0.65
+            and self._stall_dur <= 1.5 * max(self._burst_interval_ema, 2.0)
+        )
 
         if v_cum <= _EPS:
             self._smooth_t_end = None
@@ -346,24 +504,30 @@ class SmartETA:
             return None
 
         floor_v = v_cum * 0.03
-        v_fast = max(vf_raw, floor_v)
-        v_mid = max(vm_raw, floor_v)
-        v_slow = max(vs_raw, floor_v)
+        v_fast = vf_raw if vf_raw > floor_v else floor_v
+        v_mid = vm_raw if vm_raw > floor_v else floor_v
+        v_slow = vs_raw if vs_raw > floor_v else floor_v
 
-        # Online lag-1 autocorrelation persistence
         shrink = self._n_act / (self._n_act + 12.0)
         acf1 = max(min(self._cov1 / max(self._var1, 0.02), 0.95), 0.0)
         acf_eff = (1.0 - shrink) * 0.55 + shrink * acf1
-        acf_trust = max(0.2, min(1.0, (0.35 + self._ACF_GAIN * acf_eff) / (0.35 + self._ACF_GAIN * 0.65)))
+        acf_trust = max(min((0.35 + self._ACF_GAIN * acf_eff) / (0.35 + self._ACF_GAIN * 0.65), 1.0), 0.2)
 
-        # Remaining horizon gate
+        if self.total is None:
+            # Unknown total: track speed cleanly, ETA remains None until set_total() is called.
+            self.estimated_speed = v_mid if not is_chunked_mode else max(0.5 * v_cum + 0.3 * v_slow + 0.2 * v_mid, floor_v)
+            self._base_eta = None
+            self._smooth_t_end = None
+            self.eta_seconds = None
+            return None
+
+        remaining = max(self.total - c, 0.0)
         eta_rough = remaining / max(v_mid, v_cum * 0.25)
         h_short = 1.0 / (1.0 + (eta_rough / self._HORIZON_SCALE) ** self._HORIZON_POWER)
 
         vol = _sqrt(max(self._vol_var, 1e-4))
         vol_trust = 1.0 / (1.0 + self._VOL_DAMPING * vol)
 
-        # Asymmetric regime-shift detector
         log_mid_cum = _log(v_mid / v_cum)
         z_signed = log_mid_cum / (vol + 0.08)
         norm_t = max(self.elapsed * 0.15 + 4.0, 1.0)
@@ -377,7 +541,6 @@ class SmartETA:
         x_reg = max(min((reg_score - reg_thresh) * self._REGIME_SLOPE, 12.0), -12.0)
         r_shift = 1.0 / (1.0 + _exp(-x_reg))
 
-        # Physics-bounded early slow-start ramp gate
         early_decay = _exp(-self.elapsed / self._RAMP_TAU)
         ramp_ratio = max(0.0, _log(v_fast / v_cum))
         ramp_gate = 1.0 - _exp(-self._RAMP_GAIN * early_decay * ramp_ratio)
@@ -409,13 +572,17 @@ class SmartETA:
         v_pred = (w_fast * v_fast + w_mid * v_mid + w_slow * v_slow + w_cum * v_cum) / w_sum
         v_pred *= _exp(min(self._JENSEN_BOOST * self._vol_var, 0.30))
 
-        if stalled and self._v_active > _EPS:
+        if stalled and self._v_active > _EPS and not is_chunked_mode:
             stall_frac = self._stall_ema_num / max(self._stall_ema_den, _EPS)
             v_act_eff = self._v_active * max(1.0 - self._STALL_DUTY_WEIGHT * stall_frac, 0.20)
             v_eff = max(0.5 * v_pred + 0.5 * v_act_eff, floor_v)
             rem_stall = (self._STALL_ALPHA + self._stall_dur) / max(self._STALL_BETA - 1.0, 0.25)
             self.estimated_speed = v_eff
             raw_eta = (remaining / v_eff) + rem_stall
+        elif is_chunked_mode:
+            v_chunk = max(0.5 * v_cum + 0.3 * v_slow + 0.2 * v_mid, floor_v)
+            self.estimated_speed = v_chunk
+            raw_eta = remaining / v_chunk
         else:
             if v_pred <= _EPS:
                 self._smooth_t_end = None
@@ -437,45 +604,103 @@ class SmartETA:
         self.eta_seconds = eta_out
         return eta_out
 
-    def snapshot(self) -> ETASnapshot:
-        """Return an immutable snapshot of all current progress & ETA metrics."""
+    def advance(self, delta: float, timestamp: Optional[float] = None) -> Optional[float]:
+        """Increment completed units by ``delta`` and return estimated remaining seconds."""
+        d = float(delta)
+        if not _isfinite(d):
+            return self.eta_seconds
+        return self.update(self.completed + (d if d > 0.0 else 0.0), timestamp=timestamp)
+
+    @property
+    def remaining(self) -> Optional[float]:
+        """Remaining work units, or ``None`` if total is unknown."""
+        if self.total is None:
+            return None
+        rem = self.total - self.completed
+        return rem if rem > 0.0 else 0.0
+
+    @property
+    def progress(self) -> Optional[float]:
+        """Completion fraction in ``[0.0, 1.0]``, or ``None`` if total is unknown."""
+        if self.total is None:
+            return None
+        if self.total <= 0.0:
+            return 1.0
+        p = self.completed / self.total
+        return 0.0 if p <= 0.0 else (1.0 if p >= 1.0 else p)
+
+    @property
+    def is_stalled(self) -> bool:
+        """Whether the transfer/task is currently stalled."""
+        return self._is_stalled
+
+    @property
+    def is_finished(self) -> bool:
+        """Whether completed work has reached total work."""
+        return self.total is not None and (self.total <= 0.0 or self.completed >= self.total)
+
+    def snapshot(self, timestamp: Optional[float] = None) -> ETASnapshot:
+        """Return an immutable snapshot (optionally counting down via ``predict(timestamp)``)."""
+        eta = self.eta_seconds if timestamp is None else self.predict(timestamp)
         return ETASnapshot(
             completed=self.completed,
             total=self.total,
             remaining=self.remaining,
             progress=self.progress,
             elapsed_seconds=self.elapsed,
-            eta_seconds=self.eta_seconds,
+            eta_seconds=eta,
             speed=self.estimated_speed,
             is_stalled=self._is_stalled,
             is_finished=self.is_finished,
-            eta_formatted=self.format_eta(),
+            eta_formatted=format_eta(eta),
+            is_paused=self.is_paused,
         )
 
-    def format_eta(self) -> str:
-        """Format current ETA into a human-readable string (matches JS Math.round)."""
-        if self.eta_seconds is None or not _isfinite(self.eta_seconds):
-            return "--:--"
-        sec = int(_floor(max(self.eta_seconds, 0.0) + 0.5))
-        if sec < 60:
-            return f"{sec}s"
-        mins, s = divmod(sec, 60)
-        if mins < 60:
-            return f"{mins}m {s:02d}s"
-        hrs, m = divmod(mins, 60)
-        if hrs < 24:
-            return f"{hrs}h {m:02d}m"
-        days, h = divmod(hrs, 24)
-        return f"{days}d {h:02d}h"
+    def format_eta(self, seconds: Optional[float] = _UNSET) -> str:  # type: ignore[assignment]
+        """Format current ETA (or an explicit duration in seconds) into a human-readable string."""
+        val = self.eta_seconds if seconds is _UNSET else seconds
+        return format_eta(val)
 
     def format_speed(self, unit: str = "B") -> str:
         """Format estimated speed (e.g. ``42.5 MB/s`` for bytes or ``120.0 items/s``)."""
-        if self.estimated_speed is None or not _isfinite(self.estimated_speed):
-            return f"-- {unit}/s"
-        v = max(self.estimated_speed, 0.0)
-        if unit == "B":
-            for suffix in ("B/s", "KB/s", "MB/s", "GB/s", "TB/s"):
-                if v < 1024.0 or suffix == "TB/s":
-                    return f"{v:.1f} {suffix}"
-                v /= 1024.0
-        return f"{v:.1f} {unit}/s"
+        return format_speed(self.estimated_speed, unit=unit)
+
+    def __repr__(self) -> str:
+        pct = f"{self.progress * 100.0:.1f}%" if self.progress is not None else "?%"
+        return f"SmartETA({pct}, eta={self.format_eta()})"
+
+
+def format_eta(seconds: Optional[float]) -> str:
+    """Format remaining seconds into a clean, human-readable string."""
+    if seconds is None or not _isfinite(seconds):
+        return "--:--"
+    clamped = 0.0 if seconds <= 0.0 else seconds
+    if clamped >= _MAX_FORMATTABLE_SECS:
+        return "--:--"
+    sec = int(_floor(clamped + 0.5))
+    if sec < 60:
+        return f"{sec}s"
+    mins, rem_s = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m {rem_s:02d}s"
+    hrs, rem_m = divmod(mins, 60)
+    if hrs < 24:
+        return f"{hrs}h {rem_m:02d}m"
+    days, rem_h = divmod(hrs, 24)
+    return f"{days}d {rem_h:02d}h"
+
+
+def format_speed(speed: Optional[float], unit: str = "B") -> str:
+    """Format speed into a human-readable string (e.g. ``42.5 MB/s``)."""
+    u = unit if unit else "B"
+    if speed is None or not _isfinite(speed):
+        return f"-- {u}/s"
+    val = 0.0 if speed <= 0.0 else speed
+    if u == "B":
+        suffixes = ("B/s", "KB/s", "MB/s", "GB/s", "TB/s")
+        idx = 0
+        while val >= 1024.0 and idx < 4:
+            val /= 1024.0
+            idx += 1
+        return f"{val:.1f} {suffixes[idx]}"
+    return f"{val:.1f} {u}/s"

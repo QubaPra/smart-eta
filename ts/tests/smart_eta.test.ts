@@ -170,3 +170,32 @@ test("standalone formatEta / formatSpeed boundaries, toJSON, and toString", () =
   assert.equal(serialized.completed, 50);
   assert.equal("_numF" in serialized, false);
 });
+
+test("v1.1.0: initial offset, pause/resume, setTotal, and side-effect-free predict", () => {
+  const resumed = new SmartETA(1000, { startTime: 0, initial: 600 });
+  assert.equal(resumed.completed, 600);
+  const eRes = resumed.update(610, 1);
+  assert.ok(eRes !== null && eRes >= 35 && eRes <= 43);
+
+  const eta = new SmartETA(1000, { startTime: 0, smoothness: 0.4 });
+  const e1 = eta.update(100, 10);
+  assert.ok(e1 !== null);
+  assert.ok(Math.abs((eta.predict(13) ?? 0) - (e1 - 3)) < 1e-9);
+  assert.equal(eta.isStalled, false);
+
+  eta.pause(10);
+  assert.equal(eta.isPaused, true);
+  assert.equal(eta.update(150, 200), e1);
+  assert.equal(eta.predict(300), e1);
+  eta.resume(510);
+  assert.equal(eta.isPaused, false);
+  const e2 = eta.update(200, 520);
+  assert.ok(e2 !== null && e2 >= 75 && e2 <= 85);
+
+  const dyn = new SmartETA(null, { startTime: 0 });
+  assert.equal(dyn.update(100, 10), null);
+  const eDyn = dyn.setTotal(500);
+  assert.ok(eDyn !== null && eDyn >= 35 && eDyn <= 45);
+  assert.equal(dyn.setTotal(50), 0);
+  assert.equal(dyn.isFinished, true);
+});

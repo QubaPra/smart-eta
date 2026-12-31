@@ -26,7 +26,16 @@ print(f"{eta.progress * 100:.1f}% | ETA: {eta.format_eta()} | {eta.format_speed(
 
 ## Drop-in with `tqdm` and `rich`
 
-### With `tqdm`
+### 1-line `tqdm` adapter
+
+```python
+from smart_eta.tqdm import smart_tqdm
+
+for chunk in smart_tqdm(stream, total=total_bytes, unit="B", unit_scale=True):
+    process(chunk)
+```
+
+### Manual `tqdm` integration
 
 ```python
 from tqdm import tqdm

@@ -47,6 +47,7 @@ public final class SmartEta {
         private Double startTime;
         private double smoothness;
         private double minUpdateInterval;
+        private double initial;
 
         public Options() {}
 
@@ -65,9 +66,15 @@ public final class SmartEta {
             return this;
         }
 
+        public Options initial(double initial) {
+            this.initial = initial;
+            return this;
+        }
+
         public Double getStartTime() { return startTime; }
         public double getSmoothness() { return smoothness; }
         public double getMinUpdateInterval() { return minUpdateInterval; }
+        public double getInitial() { return initial; }
     }
 
     /** Immutable point-in-time summary of progress and ETA. */
@@ -145,6 +152,7 @@ public final class SmartEta {
     private final double minUpdateInterval;
 
     private double total;
+    private double initial;
     private double completed;
     private double elapsedSeconds;
     private double etaSeconds = Double.NaN;
@@ -157,6 +165,8 @@ public final class SmartEta {
     private double prevC;
     private double lastT;
     private double baseEta = Double.NaN;
+    private double pausedAt = Double.NaN;
+    private double pausedTotal;
 
     private double numF, denF;
     private double numM, denM;
@@ -179,6 +189,17 @@ public final class SmartEta {
 
     private double smoothTEnd = Double.NaN;
 
+    private double lastActiveT;
+    private double burstCount;
+    private double burstIntervalEma;
+    private double burstIntervalVar;
+
+    private double lowFlowDur;
+    private double lowFlowC0;
+    private double lowFlowT0;
+    private double lowFlowVEma;
+    private double lowFlowVVar;
+
     /** Create a new estimator with default options (maximum accuracy, smoothness = 0). */
     public SmartEta(double total) {
         this(total, null);
@@ -188,6 +209,7 @@ public final class SmartEta {
     public SmartEta(double total, Options options) {
         double sm = options != null ? options.smoothness : 0.0;
         double mi = options != null ? options.minUpdateInterval : 0.0;
+        double initC = options != null ? options.initial : 0.0;
         Double st = options != null ? options.startTime : null;
 
         if (!Double.isFinite(total) || total < 0.0) {
@@ -202,45 +224,61 @@ public final class SmartEta {
         if (!Double.isFinite(mi) || mi < 0.0) {
             throw new IllegalArgumentException("minUpdateInterval must be finite and >= 0");
         }
+        if (!Double.isFinite(initC) || initC < 0.0) {
+            throw new IllegalArgumentException("initial must be finite and >= 0");
+        }
 
         this.smoothness = normalizeZero(clamp(sm, 0.0, 1.0));
         this.minUpdateInterval = normalizeZero(mi);
-        initState(total, st != null ? st : 0.0);
+        initState(total, st != null ? st : 0.0, initC);
     }
 
     /** Atomically reset for a new run with the same total, preserving smoothness and minUpdateInterval. */
     public void reset() {
-        reset(this.total, 0.0);
+        reset(this.total, 0.0, 0.0);
     }
 
     /** Atomically reset for a new task, preserving smoothness and minUpdateInterval. */
     public void reset(double total) {
-        reset(total, 0.0);
+        reset(total, 0.0, 0.0);
     }
 
     /** Atomically reset for a new task with an explicit startTime (seconds). */
     public void reset(double total, double startTime) {
+        reset(total, startTime, 0.0);
+    }
+
+    /** Atomically reset for a new task with an explicit startTime and initial offset. */
+    public void reset(double total, double startTime, double initial) {
         if (!Double.isFinite(total) || total < 0.0) {
             throw new IllegalArgumentException("total must be finite and >= 0");
         }
         if (!Double.isFinite(startTime)) {
             throw new IllegalArgumentException("startTime must be finite");
         }
-        initState(total, startTime);
+        if (!Double.isFinite(initial) || initial < 0.0) {
+            throw new IllegalArgumentException("initial must be finite and >= 0");
+        }
+        initState(total, startTime, initial);
     }
 
-    private void initState(double total, double startTime) {
+    private void initState(double total, double startTime, double initial) {
         double tot = normalizeZero(total);
         double st = normalizeZero(startTime);
+        double initC = normalizeZero(initial);
 
         this.originNanos = System.nanoTime();
         this.total = tot;
+        this.initial = initC;
         this.startTime = st;
         this.prevT = st;
-        this.prevC = 0.0;
+        this.prevC = initC;
         this.lastT = st;
+        this.pausedAt = Double.NaN;
+        this.pausedTotal = 0.0;
 
-        double initEta = tot <= 0.0 ? 0.0 : Double.NaN;
+        boolean finished = tot <= 0.0 || initC >= tot;
+        double initEta = finished ? 0.0 : Double.NaN;
         this.baseEta = initEta;
         this.etaSeconds = initEta;
 
@@ -261,11 +299,83 @@ public final class SmartEta {
 
         this.stallDur = this.stallEmaNum = this.stallEmaDen = 0.0;
         this.stalled = false;
-        this.smoothTEnd = Double.NaN;
+        this.smoothTEnd = finished ? st : Double.NaN;
 
-        this.completed = 0.0;
+        this.lastActiveT = st;
+        this.burstCount = 0.0;
+        this.burstIntervalEma = 0.0;
+        this.burstIntervalVar = 0.0;
+
+        this.lowFlowDur = 0.0;
+        this.lowFlowC0 = initC;
+        this.lowFlowT0 = st;
+        this.lowFlowVEma = 0.0;
+        this.lowFlowVVar = 0.0;
+
+        this.completed = initC;
         this.elapsedSeconds = 0.0;
         this.estimatedSpeed = Double.NaN;
+    }
+
+    /** Dynamically update total mid-run without resetting learned speed. */
+    public Double setTotal(double total) {
+        if (!Double.isFinite(total) || total < 0.0) {
+            throw new IllegalArgumentException("total must be finite and >= 0");
+        }
+        double tot = normalizeZero(total);
+        this.total = tot;
+
+        if (tot <= 0.0 || completed >= tot) {
+            stalled = false;
+            baseEta = 0.0;
+            smoothTEnd = lastT;
+            etaSeconds = 0.0;
+            return 0.0;
+        }
+
+        if (!Double.isNaN(estimatedSpeed) && estimatedSpeed > EPS) {
+            double eta = (tot - completed) / estimatedSpeed;
+            if (Double.isFinite(eta)) {
+                baseEta = eta;
+                smoothTEnd = lastT + eta;
+                etaSeconds = eta;
+                return eta;
+            }
+        }
+        return getEtaSeconds();
+    }
+
+    public void pause() { pause(nowSeconds()); }
+
+    public void pause(double timestamp) {
+        if (!Double.isNaN(pausedAt) || !Double.isFinite(timestamp)) return;
+        pausedAt = timestamp >= lastT ? timestamp : lastT;
+    }
+
+    public void resume() { resume(nowSeconds()); }
+
+    public void resume(double timestamp) {
+        if (Double.isNaN(pausedAt) || !Double.isFinite(timestamp)) return;
+        double pauseDur = Math.max(timestamp - pausedAt, 0.0);
+        pausedTotal += pauseDur;
+        prevT += pauseDur;
+        lastT += pauseDur;
+        lastActiveT += pauseDur;
+        lowFlowT0 += pauseDur;
+        if (!Double.isNaN(smoothTEnd)) smoothTEnd += pauseDur;
+        pausedAt = Double.NaN;
+    }
+
+    public boolean isPaused() { return !Double.isNaN(pausedAt); }
+
+    public Double predict() { return predict(nowSeconds()); }
+
+    public Double predict(double timestamp) {
+        if (isFinished()) return 0.0;
+        if (Double.isNaN(etaSeconds)) return null;
+        if (!Double.isNaN(pausedAt) || !Double.isFinite(timestamp)) return etaSeconds;
+        double dtSince = timestamp - lastT;
+        return dtSince <= 0.0 ? etaSeconds : Math.max(etaSeconds - dtSince, 0.0);
     }
 
     private double nowSeconds() {
@@ -322,7 +432,7 @@ public final class SmartEta {
      * Returns {@link Double#NaN} if an estimate is not yet available.
      */
     public double updatePrimitive(double completed, double timestamp) {
-        if (!Double.isFinite(completed) || !Double.isFinite(timestamp)) {
+        if (!Double.isNaN(pausedAt) || !Double.isFinite(completed) || !Double.isFinite(timestamp)) {
             return etaSeconds;
         }
 
@@ -334,7 +444,7 @@ public final class SmartEta {
             if (timestamp > lastT) lastT = timestamp;
             if (timestamp > prevT) prevT = timestamp;
             prevC = c;
-            elapsedSeconds = Math.max(lastT - startTime, 0.0);
+            elapsedSeconds = Math.max(lastT - startTime - pausedTotal, 0.0);
             stalled = false;
             smoothTEnd = lastT;
             baseEta = 0.0;
@@ -353,7 +463,7 @@ public final class SmartEta {
 
         if (minUpdateInterval > 0.0 && dt < minUpdateInterval && !Double.isNaN(baseEta)) {
             lastT = timestamp;
-            elapsedSeconds = Math.max(timestamp - startTime, 0.0);
+            elapsedSeconds = Math.max(timestamp - startTime - pausedTotal, 0.0);
             double fastEta = Math.max(baseEta - dt, 0.0);
             etaSeconds = fastEta;
             return fastEta;
@@ -363,15 +473,16 @@ public final class SmartEta {
         lastT = timestamp;
         prevT = timestamp;
         prevC = c;
-        elapsedSeconds = timestamp - startTime;
+        elapsedSeconds = Math.max(timestamp - startTime - pausedTotal, 0.0);
         double remaining = Math.max(total - c, 0.0);
 
         if (elapsedSeconds <= 0.0) {
             return etaSeconds;
         }
 
+        double workDone = Math.max(c - initial, 0.0);
         double vInst = dc / dt;
-        double vCum = c > 0.0 ? c / elapsedSeconds : 0.0;
+        double vCum = workDone > 0.0 ? workDone / elapsedSeconds : 0.0;
 
         // Bias-corrected continuous-time multi-scale EMAs.
         double df = Math.exp(-dt / TAU_FAST);
@@ -391,7 +502,33 @@ public final class SmartEta {
 
         // Detect temporary stall / disconnect.
         double vRef = vActive > EPS ? vActive : Math.max(Math.max(vCum, vmRaw), EPS);
-        boolean isNowStalled = dc <= 0.0 || vInst < 0.05 * vRef;
+        boolean rawStalled = dc <= 0.0 || vInst < 0.05 * vRef;
+
+        if (rawStalled && dc > 0.0) {
+            if (lowFlowDur == 0.0) {
+                lowFlowC0 = c - dc;
+                lowFlowT0 = timestamp - dt;
+                lowFlowVEma = vInst;
+                lowFlowVVar = 0.0;
+            } else {
+                double dvLf = Math.log(Math.max(vInst, EPS) / Math.max(lowFlowVEma, EPS));
+                lowFlowVEma = 0.7 * lowFlowVEma + 0.3 * vInst;
+                lowFlowVVar = 0.7 * lowFlowVVar + 0.3 * Math.min(dvLf * dvLf, 4.0);
+            }
+            lowFlowDur += dt;
+            if (lowFlowDur >= 5.0 && Math.sqrt(Math.max(lowFlowVVar, 0.0)) <= 0.28) {
+                rawStalled = false;
+                double vTier = Math.max((c - lowFlowC0) / Math.max(timestamp - lowFlowT0, dt), vInst);
+                vActive = vTier;
+                actDen = Math.min(actDen, lowFlowDur);
+                actNum = vTier * actDen;
+                lowFlowDur = 0.0;
+            }
+        } else {
+            lowFlowDur = 0.0;
+        }
+
+        boolean isNowStalled = rawStalled;
         stalled = isNowStalled;
 
         double dsEma = Math.exp(-dt / 50.0);
@@ -401,19 +538,41 @@ public final class SmartEta {
         if (isNowStalled) {
             stallDur += dt;
         } else {
+            double gap = timestamp - lastActiveT;
+            if (stallDur > 0.0 && gap > dt * 1.5) {
+                burstCount += 1.0;
+                if (burstCount == 1.0) {
+                    burstIntervalEma = gap;
+                    burstIntervalVar = 0.0;
+                } else {
+                    double diffG = gap - burstIntervalEma;
+                    burstIntervalEma = 0.7 * burstIntervalEma + 0.3 * gap;
+                    burstIntervalVar = 0.7 * burstIntervalVar + 0.3 * (diffG * diffG);
+                }
+            } else if (stallDur == 0.0) {
+                burstCount = Math.max(0.0, burstCount - 0.5);
+            }
+
+            double cvGapAct = Math.sqrt(Math.max(burstIntervalVar, 0.0)) / Math.max(burstIntervalEma, EPS);
+            boolean chunkedConfirmed = burstCount >= 3.0 && cvGapAct < 0.65;
+
+            double effDtAct = (chunkedConfirmed && stallDur > 0.0) ? gap : dt;
+            lastActiveT = timestamp;
             stallDur = 0.0;
-            double da = Math.exp(-dt / 25.0);
+
+            double da = Math.exp(-effDtAct / 25.0);
             actNum = da * actNum + dc;
-            actDen = da * actDen + dt;
+            actDen = da * actDen + effDtAct;
             vActive = actNum / actDen;
 
             if (vInst > EPS && vsRaw > EPS && vCum > EPS) {
-                double dev = Math.log(vInst / vsRaw);
+                double vObs = Math.max(chunkedConfirmed ? (dc / effDtAct) : vInst, EPS);
+                double dev = Math.log(vObs / vsRaw);
                 double cDec = Math.exp(-dt / 60.0);
                 double aV = 1.0 - cDec;
                 volVar = cDec * volVar + aV * Math.min(dev * dev, 4.0);
 
-                double xInst = Math.log(vInst);
+                double xInst = Math.log(vObs);
                 if (Double.isNaN(xPrev)) {
                     muLog = xInst;
                     xPrev = xInst;
@@ -427,11 +586,16 @@ public final class SmartEta {
                     nAct += 1.0;
                 }
 
-                double diffCum = clamp(Math.log(vInst / vCum), -2.0, 2.0);
+                double diffCum = clamp(Math.log(vObs / vCum), -2.0, 2.0);
                 cusumPos = Math.max(0.0, cDec * cusumPos + (diffCum - 0.15) * dt);
                 cusumNeg = Math.max(0.0, cDec * cusumNeg + (-diffCum - 0.15) * dt);
             }
         }
+
+        double cvGap = Math.sqrt(Math.max(burstIntervalVar, 0.0)) / Math.max(burstIntervalEma, EPS);
+        boolean isChunkedMode = burstCount >= 3.0
+                && cvGap < 0.65
+                && stallDur <= 1.5 * Math.max(burstIntervalEma, 2.0);
 
         if (vCum <= EPS) {
             smoothTEnd = Double.NaN;
@@ -506,13 +670,17 @@ public final class SmartEta {
         vPred *= Math.exp(Math.min(JENSEN_BOOST * volVar, 0.30));
 
         double rawEta;
-        if (isNowStalled && vActive > EPS) {
+        if (isNowStalled && vActive > EPS && !isChunkedMode) {
             double stallFrac = stallEmaNum / Math.max(stallEmaDen, EPS);
             double vActEff = vActive * Math.max(1.0 - STALL_DUTY_WEIGHT * stallFrac, 0.20);
             double vEff = Math.max(0.5 * vPred + 0.5 * vActEff, floorV);
             double remStall = (STALL_ALPHA + stallDur) / Math.max(STALL_BETA - 1.0, 0.25);
             estimatedSpeed = vEff;
             rawEta = (remaining / vEff) + remStall;
+        } else if (isChunkedMode) {
+            double vChunk = Math.max(0.5 * vCum + 0.3 * vSlow + 0.2 * vMid, floorV);
+            estimatedSpeed = vChunk;
+            rawEta = remaining / vChunk;
         } else {
             if (vPred <= EPS) {
                 smoothTEnd = Double.NaN;

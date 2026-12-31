@@ -1,6 +1,6 @@
 {
   "name": "@qubapra/smart-eta",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Zero-dependency, empirically tuned ETA and speed estimator for progress bars and downloads",
   "author": "QubaPra",
   "license": "MIT",

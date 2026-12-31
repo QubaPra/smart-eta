@@ -89,7 +89,7 @@ fun main() {
         cases++
         cur = arrEnd + 1
     }
-    checkCond(cases == 5 && steps > 30, "all 5 spec cases parsed")
+    checkCond(cases == 6 && steps > 50, "all 6 spec cases parsed")
 
     // Kotlin-specific checks: etaDuration overflow -> null, atomic reset, formatting
     val huge = SmartEta(total = 1e20, startTime = 0.0)

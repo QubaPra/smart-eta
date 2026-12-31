@@ -6,7 +6,7 @@
 [![npm](https://img.shields.io/npm/v/@qubapra/smart-eta?logo=npm&logoColor=white&color=CB3837)](https://www.npmjs.com/package/@qubapra/smart-eta)
 [![crates.io](https://img.shields.io/crates/v/smart-eta?logo=rust&logoColor=white&color=DEA584)](https://crates.io/crates/smart-eta)
 [![NuGet](https://img.shields.io/nuget/v/SmartEta?logo=nuget&logoColor=white&color=004880)](https://www.nuget.org/packages/SmartEta)
-[![Go](https://img.shields.io/badge/go-v1.0.1-00ADD8?logo=go&logoColor=white)](https://pkg.go.dev/github.com/QubaPra/smart-eta/go)
+[![Go](https://img.shields.io/badge/go-v1.1.0-00ADD8?logo=go&logoColor=white)](https://pkg.go.dev/github.com/QubaPra/smart-eta/go)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?logo=opensourceinitiative&logoColor=white)](https://github.com/QubaPra/smart-eta/blob/main/LICENSE)
 
 Zero-dependency, empirically tuned ETA estimator for downloads, file transfers, builds, and progress bars.
@@ -175,10 +175,14 @@ eta.update(50_000_000.0)
 println("${eta.formatEta()} | ${eta.formatSpeed()}")
 ```
 
-## Options
+## Options and lifecycle helpers
 
 - **`smoothness`** (`0.0` to `1.0`, default `0.0`): Optional UI display damping applied to the predicted finish timestamp `t + eta`, so steady-state countdowns stay accurate without lag. Use `0.0` for lowest raw error, or `0.3` to `0.6` for calmer UI text.
 - **`min_update_interval`** (seconds, default `0.0`): Skips full math recalculation when called faster than this interval and serves an `O(1)` countdown fast-path instead.
+- **`initial`** (default `0.0`): Starting completed work offset for resuming downloads or ML checkpoints without an artificial speed spike.
+- **`pause()` / `resume()`**: Excludes user pauses, OS sleep, or ML validation pauses from elapsed time and EMAs.
+- **`set_total(total)`**: Updates total work mid-run without resetting learned speed.
+- **`predict()`**: Side-effect-free countdown for high-frequency UI rendering (e.g. 60 FPS in Unity or browsers) without triggering false stalls.
 - **`start_time`** (optional float seconds): Explicit monotonic clock for deterministic tests or replaying recorded logs.
 
 ## How it works

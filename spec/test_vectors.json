@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
+  "version": "1.1.0",
   "cases": [
     {
       "name": "steady_100s",
@@ -301,6 +301,147 @@
           "timestamp": 10.0,
           "expected_eta": 0.0,
           "expected_formatted": "0s"
+        }
+      ]
+    },
+    {
+      "name": "chunked_upload_v11",
+      "total": 1000.0,
+      "start_time": 0.0,
+      "smoothness": 0.0,
+      "min_update_interval": 0.0,
+      "steps": [
+        {
+          "completed": 0.0,
+          "timestamp": 1.0,
+          "expected_eta": null,
+          "expected_formatted": "--:--"
+        },
+        {
+          "completed": 0.0,
+          "timestamp": 2.0,
+          "expected_eta": null,
+          "expected_formatted": "--:--"
+        },
+        {
+          "completed": 0.0,
+          "timestamp": 3.0,
+          "expected_eta": null,
+          "expected_formatted": "--:--"
+        },
+        {
+          "completed": 0.0,
+          "timestamp": 4.0,
+          "expected_eta": null,
+          "expected_formatted": "--:--"
+        },
+        {
+          "completed": 50.0,
+          "timestamp": 5.0,
+          "expected_eta": 29.441993142,
+          "expected_formatted": "29s"
+        },
+        {
+          "completed": 50.0,
+          "timestamp": 6.0,
+          "expected_eta": 43.291949671,
+          "expected_formatted": "43s"
+        },
+        {
+          "completed": 50.0,
+          "timestamp": 7.0,
+          "expected_eta": 47.238566642,
+          "expected_formatted": "47s"
+        },
+        {
+          "completed": 50.0,
+          "timestamp": 8.0,
+          "expected_eta": 49.432244398,
+          "expected_formatted": "49s"
+        },
+        {
+          "completed": 50.0,
+          "timestamp": 9.0,
+          "expected_eta": 51.13993007,
+          "expected_formatted": "51s"
+        },
+        {
+          "completed": 100.0,
+          "timestamp": 10.0,
+          "expected_eta": 28.061283534,
+          "expected_formatted": "28s"
+        },
+        {
+          "completed": 100.0,
+          "timestamp": 11.0,
+          "expected_eta": 40.901978611,
+          "expected_formatted": "41s"
+        },
+        {
+          "completed": 100.0,
+          "timestamp": 12.0,
+          "expected_eta": 43.86155625,
+          "expected_formatted": "44s"
+        },
+        {
+          "completed": 100.0,
+          "timestamp": 13.0,
+          "expected_eta": 45.687078186,
+          "expected_formatted": "46s"
+        },
+        {
+          "completed": 100.0,
+          "timestamp": 14.0,
+          "expected_eta": 47.0959734,
+          "expected_formatted": "47s"
+        },
+        {
+          "completed": 150.0,
+          "timestamp": 15.0,
+          "expected_eta": 82.346307948,
+          "expected_formatted": "1m 22s"
+        },
+        {
+          "completed": 150.0,
+          "timestamp": 16.0,
+          "expected_eta": 88.625415458,
+          "expected_formatted": "1m 29s"
+        },
+        {
+          "completed": 150.0,
+          "timestamp": 17.0,
+          "expected_eta": 95.005778222,
+          "expected_formatted": "1m 35s"
+        },
+        {
+          "completed": 150.0,
+          "timestamp": 18.0,
+          "expected_eta": 101.487645545,
+          "expected_formatted": "1m 41s"
+        },
+        {
+          "completed": 150.0,
+          "timestamp": 19.0,
+          "expected_eta": 108.07121788,
+          "expected_formatted": "1m 48s"
+        },
+        {
+          "completed": 200.0,
+          "timestamp": 20.0,
+          "expected_eta": 77.50240748,
+          "expected_formatted": "1m 18s"
+        },
+        {
+          "completed": 200.0,
+          "timestamp": 22.0,
+          "expected_eta": 86.916831486,
+          "expected_formatted": "1m 27s"
+        },
+        {
+          "completed": 250.0,
+          "timestamp": 25.0,
+          "expected_eta": 72.928459288,
+          "expected_formatted": "1m 13s"
         }
       ]
     }

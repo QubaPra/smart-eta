@@ -1,6 +1,6 @@
 """smart-eta: Zero-dependency intelligent ETA and speed estimator."""
 
-from smart_eta.estimator import ETASnapshot, SmartETA
+from smart_eta.estimator import ETASnapshot, SmartETA, format_eta, format_speed
 
-__version__ = "1.0.1"
-__all__ = ["ETASnapshot", "SmartETA", "__version__"]
+__version__ = "1.1.0"
+__all__ = ["ETASnapshot", "SmartETA", "format_eta", "format_speed", "__version__"]

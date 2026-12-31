@@ -54,6 +54,8 @@ pub enum SmartEtaError {
     InvalidSmoothness,
     /// `min_update_interval` must be finite and `>= 0.0`.
     InvalidMinUpdateInterval,
+    /// `initial` must be finite and `>= 0.0`.
+    InvalidInitial,
 }
 
 impl fmt::Display for SmartEtaError {
@@ -65,6 +67,7 @@ impl fmt::Display for SmartEtaError {
             Self::InvalidMinUpdateInterval => {
                 f.write_str("min_update_interval must be finite and >= 0")
             }
+            Self::InvalidInitial => f.write_str("initial must be finite and >= 0"),
         }
     }
 }
@@ -83,16 +86,19 @@ pub struct SmartEtaOptions {
     pub smoothness: f64,
     /// Optional minimum interval (seconds) between full recalculations (`0.0` = every call).
     pub min_update_interval: f64,
+    /// Optional starting completed work offset (e.g. resuming a download or checkpoint).
+    pub initial: f64,
 }
 
 impl SmartEtaOptions {
-    /// Create default options (`smoothness = 0.0`, `min_update_interval = 0.0`).
+    /// Create default options (`smoothness = 0.0`, `min_update_interval = 0.0`, `initial = 0.0`).
     #[must_use]
     pub const fn new() -> Self {
         Self {
             start_time: None,
             smoothness: 0.0,
             min_update_interval: 0.0,
+            initial: 0.0,
         }
     }
 
@@ -111,6 +117,12 @@ impl SmartEtaOptions {
     #[must_use]
     pub const fn with_min_update_interval(mut self, min_update_interval: f64) -> Self {
         self.min_update_interval = min_update_interval;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_initial(mut self, initial: f64) -> Self {
+        self.initial = initial;
         self
     }
 }
@@ -190,6 +202,7 @@ pub fn format_speed(speed: Option<f64>, unit: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct SmartEta {
     total: f64,
+    initial: f64,
     smoothness: f64,
     min_update_interval: f64,
 
@@ -204,6 +217,8 @@ pub struct SmartEta {
     prev_c: f64,
     last_t: f64,
     base_eta: Option<f64>,
+    paused_at: Option<f64>,
+    paused_total: f64,
 
     num_f: f64,
     den_f: f64,
@@ -231,6 +246,17 @@ pub struct SmartEta {
     stall_ema_den: f64,
     is_stalled: bool,
     smooth_t_end: Option<f64>,
+
+    last_active_t: f64,
+    burst_count: f64,
+    burst_interval_ema: f64,
+    burst_interval_var: f64,
+
+    low_flow_dur: f64,
+    low_flow_c0: f64,
+    low_flow_t0: f64,
+    low_flow_v_ema: f64,
+    low_flow_v_var: f64,
 }
 
 impl SmartEta {
@@ -251,9 +277,13 @@ impl SmartEta {
         if !options.min_update_interval.is_finite() || options.min_update_interval < 0.0 {
             return Err(SmartEtaError::InvalidMinUpdateInterval);
         }
+        if !options.initial.is_finite() || options.initial < 0.0 {
+            return Err(SmartEtaError::InvalidInitial);
+        }
 
         let mut est = Self {
             total: 0.0,
+            initial: 0.0,
             smoothness: options.smoothness.clamp(0.0, 1.0),
             min_update_interval: options.min_update_interval,
             completed: 0.0,
@@ -266,6 +296,8 @@ impl SmartEta {
             prev_c: 0.0,
             last_t: 0.0,
             base_eta: None,
+            paused_at: None,
+            paused_total: 0.0,
             num_f: 0.0,
             den_f: 0.0,
             num_m: 0.0,
@@ -288,8 +320,17 @@ impl SmartEta {
             stall_ema_den: 0.0,
             is_stalled: false,
             smooth_t_end: None,
+            last_active_t: 0.0,
+            burst_count: 0.0,
+            burst_interval_ema: 0.0,
+            burst_interval_var: 0.0,
+            low_flow_dur: 0.0,
+            low_flow_c0: 0.0,
+            low_flow_t0: 0.0,
+            low_flow_v_ema: 0.0,
+            low_flow_v_var: 0.0,
         };
-        est.try_reset(Some(total), options.start_time)?;
+        est.try_reset_with_initial(Some(total), options.start_time, options.initial)?;
         Ok(est)
     }
 
@@ -301,32 +342,50 @@ impl SmartEta {
         total: Option<f64>,
         start_time: Option<f64>,
     ) -> Result<(), SmartEtaError> {
+        self.try_reset_with_initial(total, start_time, 0.0)
+    }
+
+    /// Reset estimator state with an explicit starting completed work offset `initial`.
+    pub fn try_reset_with_initial(
+        &mut self,
+        total: Option<f64>,
+        start_time: Option<f64>,
+        initial: f64,
+    ) -> Result<(), SmartEtaError> {
         let raw_tot = total.unwrap_or(self.total);
         if !raw_tot.is_finite() || raw_tot < 0.0 {
             return Err(SmartEtaError::InvalidTotal);
         }
         let tot = if raw_tot == 0.0 { 0.0 } else { raw_tot };
 
+        if !initial.is_finite() || initial < 0.0 {
+            return Err(SmartEtaError::InvalidInitial);
+        }
+        let init_c = if initial == 0.0 { 0.0 } else { initial };
+
         let t0 = match start_time {
             Some(v) => {
                 if !v.is_finite() {
                     return Err(SmartEtaError::InvalidStartTime);
                 }
-                v
+                if v == 0.0 { 0.0 } else { v }
             }
             None => 0.0,
         };
 
-        // Only mutate state after all validation succeeds
         self.origin = Instant::now();
-        let init_eta = if tot == 0.0 { Some(0.0) } else { None };
+        let finished = tot == 0.0 || init_c >= tot;
+        let init_eta = if finished { Some(0.0) } else { None };
 
         self.total = tot;
+        self.initial = init_c;
         self.start_time = t0;
         self.prev_t = t0;
-        self.prev_c = 0.0;
+        self.prev_c = init_c;
         self.last_t = t0;
         self.base_eta = init_eta;
+        self.paused_at = None;
+        self.paused_total = 0.0;
 
         self.num_f = 0.0;
         self.den_f = 0.0;
@@ -353,13 +412,124 @@ impl SmartEta {
         self.stall_ema_num = 0.0;
         self.stall_ema_den = 0.0;
         self.is_stalled = false;
-        self.smooth_t_end = None;
+        self.smooth_t_end = if finished { Some(t0) } else { None };
 
-        self.completed = 0.0;
+        self.last_active_t = t0;
+        self.burst_count = 0.0;
+        self.burst_interval_ema = 0.0;
+        self.burst_interval_var = 0.0;
+
+        self.low_flow_dur = 0.0;
+        self.low_flow_c0 = init_c;
+        self.low_flow_t0 = t0;
+        self.low_flow_v_ema = 0.0;
+        self.low_flow_v_var = 0.0;
+
+        self.completed = init_c;
         self.elapsed = 0.0;
         self.estimated_speed = None;
         self.eta_seconds = init_eta;
         Ok(())
+    }
+
+    /// Dynamically update `total` mid-run without resetting learned speed.
+    pub fn set_total(&mut self, total: f64) -> Result<Option<f64>, SmartEtaError> {
+        if !total.is_finite() || total < 0.0 {
+            return Err(SmartEtaError::InvalidTotal);
+        }
+        let tot = if total == 0.0 { 0.0 } else { total };
+        self.total = tot;
+
+        if tot <= 0.0 || self.completed >= tot {
+            self.is_stalled = false;
+            self.base_eta = Some(0.0);
+            self.smooth_t_end = Some(self.last_t);
+            self.eta_seconds = Some(0.0);
+            return Ok(Some(0.0));
+        }
+
+        if let Some(spd) = self.estimated_speed {
+            if spd > EPS {
+                let eta = (tot - self.completed) / spd;
+                if eta.is_finite() {
+                    self.base_eta = Some(eta);
+                    self.smooth_t_end = Some(self.last_t + eta);
+                    self.eta_seconds = Some(eta);
+                    return Ok(Some(eta));
+                }
+            }
+        }
+        Ok(self.eta_seconds)
+    }
+
+    /// Pause elapsed time and speed tracking using the internal monotonic clock.
+    pub fn pause(&mut self) {
+        let t = self.start_time + self.origin.elapsed().as_secs_f64();
+        self.pause_at(t);
+    }
+
+    /// Pause elapsed time and speed tracking at an explicit `timestamp` (seconds).
+    pub fn pause_at(&mut self, timestamp: f64) {
+        if self.paused_at.is_some() || !timestamp.is_finite() {
+            return;
+        }
+        self.paused_at = Some(timestamp.max(self.last_t));
+    }
+
+    /// Resume tracking after [`SmartEta::pause`] using the internal monotonic clock.
+    pub fn resume(&mut self) {
+        let t = self.start_time + self.origin.elapsed().as_secs_f64();
+        self.resume_at(t);
+    }
+
+    /// Resume tracking after [`SmartEta::pause_at`] at an explicit `timestamp` (seconds).
+    pub fn resume_at(&mut self, timestamp: f64) {
+        let paused_at = match self.paused_at {
+            Some(p) if timestamp.is_finite() => p,
+            _ => return,
+        };
+        let pause_dur = (timestamp - paused_at).max(0.0);
+        self.paused_total += pause_dur;
+        self.prev_t += pause_dur;
+        self.last_t += pause_dur;
+        self.last_active_t += pause_dur;
+        self.low_flow_t0 += pause_dur;
+        if let Some(end) = self.smooth_t_end {
+            self.smooth_t_end = Some(end + pause_dur);
+        }
+        self.paused_at = None;
+    }
+
+    /// Whether the estimator is currently paused.
+    #[must_use]
+    #[inline]
+    pub fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    /// Side-effect-free ETA countdown for high-frequency UI rendering using the monotonic clock.
+    #[must_use]
+    pub fn predict(&self) -> Option<f64> {
+        let t = self.start_time + self.origin.elapsed().as_secs_f64();
+        self.predict_at(t)
+    }
+
+    /// Side-effect-free ETA countdown at an explicit `timestamp` (seconds).
+    #[must_use]
+    pub fn predict_at(&self, timestamp: f64) -> Option<f64> {
+        if self.is_finished() {
+            return Some(0.0);
+        }
+        let eta = self.eta_seconds?;
+        if self.paused_at.is_some() || !timestamp.is_finite() {
+            return Some(eta);
+        }
+        let dt_since = timestamp - self.last_t;
+        if dt_since <= 0.0 {
+            Some(eta)
+        } else {
+            Some((eta - dt_since).max(0.0))
+        }
     }
 
     /// Reset estimator state, reusing the current `total` and resetting the monotonic clock.
@@ -493,18 +663,19 @@ impl SmartEta {
     ///
     /// Non-finite inputs (`NaN` / `±inf`) are safely ignored without poisoning internal state.
     pub fn update_at(&mut self, completed: f64, timestamp: f64) -> Option<f64> {
-        if !completed.is_finite() || !timestamp.is_finite() {
+        if self.paused_at.is_some() || !completed.is_finite() || !timestamp.is_finite() {
             return self.eta_seconds;
         }
 
-        let c = completed.max(self.completed);
+        let c_raw = completed.max(self.completed);
+        let c = if c_raw == 0.0 { 0.0 } else { c_raw };
         self.completed = c;
 
         if self.total <= 0.0 || c >= self.total {
             self.last_t = timestamp.max(self.last_t);
             self.prev_t = timestamp.max(self.prev_t);
             self.prev_c = c;
-            self.elapsed = (self.last_t - self.start_time).max(0.0);
+            self.elapsed = (self.last_t - self.start_time - self.paused_total).max(0.0);
             self.is_stalled = false;
             self.smooth_t_end = Some(self.last_t);
             self.base_eta = Some(0.0);
@@ -524,7 +695,7 @@ impl SmartEta {
         if self.min_update_interval > 0.0 && dt < self.min_update_interval {
             if let Some(base) = self.base_eta {
                 self.last_t = timestamp;
-                self.elapsed = (timestamp - self.start_time).max(0.0);
+                self.elapsed = (timestamp - self.start_time - self.paused_total).max(0.0);
                 let fast_eta = (base - dt).max(0.0);
                 self.eta_seconds = Some(fast_eta);
                 return Some(fast_eta);
@@ -535,15 +706,16 @@ impl SmartEta {
         self.last_t = timestamp;
         self.prev_t = timestamp;
         self.prev_c = c;
-        self.elapsed = timestamp - self.start_time;
+        self.elapsed = (timestamp - self.start_time - self.paused_total).max(0.0);
         let remaining = (self.total - c).max(0.0);
 
         if self.elapsed <= 0.0 {
             return self.eta_seconds;
         }
 
+        let work_done = (c - self.initial).max(0.0);
         let v_inst = dc / dt;
-        let v_cum = if c > 0.0 { c / self.elapsed } else { 0.0 };
+        let v_cum = if work_done > 0.0 { work_done / self.elapsed } else { 0.0 };
 
         // Bias-corrected continuous-time multi-scale EMAs
         let df = (-dt / TAU_FAST).exp();
@@ -567,7 +739,34 @@ impl SmartEta {
         } else {
             v_cum.max(vm_raw).max(EPS)
         };
-        let stalled = dc <= 0.0 || v_inst < 0.05 * v_ref;
+        let mut raw_stalled = dc <= 0.0 || v_inst < 0.05 * v_ref;
+
+        // Unstick false stall on steady lower-speed active tier (e.g. USB flash after RAM cache)
+        if raw_stalled && dc > 0.0 {
+            if self.low_flow_dur == 0.0 {
+                self.low_flow_c0 = c - dc;
+                self.low_flow_t0 = timestamp - dt;
+                self.low_flow_v_ema = v_inst;
+                self.low_flow_v_var = 0.0;
+            } else {
+                let dv_lf = (v_inst.max(EPS) / self.low_flow_v_ema.max(EPS)).ln();
+                self.low_flow_v_ema = 0.7 * self.low_flow_v_ema + 0.3 * v_inst;
+                self.low_flow_v_var = 0.7 * self.low_flow_v_var + 0.3 * (dv_lf * dv_lf).min(4.0);
+            }
+            self.low_flow_dur += dt;
+            if self.low_flow_dur >= 5.0 && self.low_flow_v_var.max(0.0).sqrt() <= 0.28 {
+                raw_stalled = false;
+                let v_tier = ((c - self.low_flow_c0) / (timestamp - self.low_flow_t0).max(dt)).max(v_inst);
+                self.v_active = v_tier;
+                self.act_den = self.act_den.min(self.low_flow_dur);
+                self.act_num = v_tier * self.act_den;
+                self.low_flow_dur = 0.0;
+            }
+        } else {
+            self.low_flow_dur = 0.0;
+        }
+
+        let stalled = raw_stalled;
         self.is_stalled = stalled;
 
         let ds_ema = (-dt / 50.0).exp();
@@ -577,19 +776,41 @@ impl SmartEta {
         if stalled {
             self.stall_dur += dt;
         } else {
+            let gap = timestamp - self.last_active_t;
+            if self.stall_dur > 0.0 && gap > dt * 1.5 {
+                self.burst_count += 1.0;
+                if self.burst_count == 1.0 {
+                    self.burst_interval_ema = gap;
+                    self.burst_interval_var = 0.0;
+                } else {
+                    let diff_g = gap - self.burst_interval_ema;
+                    self.burst_interval_ema = 0.7 * self.burst_interval_ema + 0.3 * gap;
+                    self.burst_interval_var = 0.7 * self.burst_interval_var + 0.3 * (diff_g * diff_g);
+                }
+            } else if self.stall_dur == 0.0 {
+                self.burst_count = (self.burst_count - 0.5).max(0.0);
+            }
+
+            let cv_gap = self.burst_interval_var.max(0.0).sqrt() / self.burst_interval_ema.max(EPS);
+            let chunked_confirmed = self.burst_count >= 3.0 && cv_gap < 0.65;
+
+            let eff_dt_act = if chunked_confirmed && self.stall_dur > 0.0 { gap } else { dt };
+            self.last_active_t = timestamp;
             self.stall_dur = 0.0;
-            let da = (-dt / 25.0).exp();
+
+            let da = (-eff_dt_act / 25.0).exp();
             self.act_num = da * self.act_num + dc;
-            self.act_den = da * self.act_den + dt;
+            self.act_den = da * self.act_den + eff_dt_act;
             self.v_active = self.act_num / self.act_den;
 
             if v_inst > EPS && vs_raw > EPS && v_cum > EPS {
-                let dev = (v_inst / vs_raw).ln();
+                let v_obs = if chunked_confirmed { dc / eff_dt_act } else { v_inst }.max(EPS);
+                let dev = (v_obs / vs_raw).ln();
                 let c_dec = (-dt / 60.0).exp();
                 let a_v = 1.0 - c_dec;
                 self.vol_var = c_dec * self.vol_var + a_v * (dev * dev).min(4.0);
 
-                let x_inst = v_inst.ln();
+                let x_inst = v_obs.ln();
                 match self.x_prev {
                     None => {
                         self.mu_log = x_inst;
@@ -606,11 +827,16 @@ impl SmartEta {
                     }
                 }
 
-                let diff_cum = (v_inst / v_cum).ln().clamp(-2.0, 2.0);
+                let diff_cum = (v_obs / v_cum).ln().clamp(-2.0, 2.0);
                 self.cusum_pos = (c_dec * self.cusum_pos + (diff_cum - 0.15) * dt).max(0.0);
                 self.cusum_neg = (c_dec * self.cusum_neg + (-diff_cum - 0.15) * dt).max(0.0);
             }
         }
+
+        let cv_gap = self.burst_interval_var.max(0.0).sqrt() / self.burst_interval_ema.max(EPS);
+        let is_chunked_mode = self.burst_count >= 3.0
+            && cv_gap < 0.65
+            && self.stall_dur <= 1.5 * self.burst_interval_ema.max(2.0);
 
         if v_cum <= EPS {
             self.smooth_t_end = None;
@@ -679,13 +905,17 @@ impl SmartEta {
         let mut v_pred = (w_fast * v_fast + w_mid * v_mid + w_slow * v_slow + w_cum * v_cum) / w_sum;
         v_pred *= (JENSEN_BOOST * self.vol_var).min(0.30).exp();
 
-        let raw_eta = if stalled && self.v_active > EPS {
+        let raw_eta = if stalled && self.v_active > EPS && !is_chunked_mode {
             let stall_frac = self.stall_ema_num / self.stall_ema_den.max(EPS);
             let v_act_eff = self.v_active * (1.0 - STALL_DUTY_WEIGHT * stall_frac).max(0.20);
             let v_eff = (0.5 * v_pred + 0.5 * v_act_eff).max(floor_v);
             let rem_stall = (STALL_ALPHA + self.stall_dur) / (STALL_BETA - 1.0).max(0.25);
             self.estimated_speed = Some(v_eff);
             (remaining / v_eff) + rem_stall
+        } else if is_chunked_mode {
+            let v_chunk = (0.5 * v_cum + 0.3 * v_slow + 0.2 * v_mid).max(floor_v);
+            self.estimated_speed = Some(v_chunk);
+            remaining / v_chunk
         } else {
             if v_pred <= EPS {
                 self.smooth_t_end = None;
