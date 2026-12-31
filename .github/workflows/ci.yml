@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.8", "3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install pytest
+      - run: pytest -v python/tests/test_smart_eta.py
+        env:
+          PYTHONPATH: python/src
+
+  typescript:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - working-directory: ts
+        run: |
+          npm install
+          npm run build
+          node --experimental-strip-types --test tests/smart_eta.test.ts
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - working-directory: rust
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release
+
+  csharp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - run: dotnet run --configuration Release --project csharp/SmartEta.Tests/SmartEta.Tests.csproj
+
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - working-directory: go
+        run: |
+          go vet ./...
+          go test -v -race ./...
+
+  c-and-cpp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - working-directory: c
+        run: |
+          gcc -std=c99 -O3 -Wall -Wextra -Werror -pedantic -Wconversion -Wshadow test_c.c -lm -o test_c
+          ./test_c
+          g++ -std=c++17 -O3 -Wall -Wextra -Werror -pedantic -Wconversion -Wshadow test_cpp.cpp -o test_cpp
+          ./test_cpp
+          g++ -std=c++17 -O3 -fno-exceptions -Wall -Wextra -Werror -pedantic test_cpp.cpp -o test_cpp_noex
+          ./test_cpp_noex
+
+  java:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - working-directory: java
+        run: |
+          mkdir -p build_test
+          javac --release 8 -Xlint:all -Werror -d build_test src/main/java/io/smarteta/SmartEta.java src/test/java/io/smarteta/SmartEtaTest.java
+          java -cp build_test io.smarteta.SmartEtaTest
+
+  kotlin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - working-directory: kotlin
+        run: |
+          KOTLIN_VER=2.0.21
+          curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VER}/kotlin-compiler-${KOTLIN_VER}.zip" -o kotlinc.zip
+          unzip -q kotlinc.zip
+          ./kotlinc/bin/kotlinc SmartEta.kt SmartEtaTest.kt -include-runtime -d smarteta-test.jar
+          java -jar smarteta-test.jar

@@ -87,7 +87,7 @@ export interface SmartETAOptions {
   startTime?: number;
   /**
    * Optional UI display smoothing in `[0.0, 1.0]`.
-   * `0.0` (default) gives maximum raw accuracy. Higher values (e.g. `0.3`–`0.7`)
+   * `0.0` (default) gives maximum raw accuracy. Higher values (e.g. `0.3` to `0.7`)
    * gently damp sudden jumps in the displayed ETA without adding steady-state lag.
    */
   smoothness?: number;

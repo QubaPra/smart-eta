@@ -1,3 +1,3 @@
-module github.com/smart-eta/smart-eta/go
+module github.com/QubaPra/smart-eta/go
 
 go 1.21

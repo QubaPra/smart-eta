@@ -1,4 +1,4 @@
-"""Comprehensive unit, edge-case, and cross-language test-vector suite for smart-eta."""
+"""Unit, edge-case, and cross-language test-vector suite for smart-eta."""
 
 from __future__ import annotations
 

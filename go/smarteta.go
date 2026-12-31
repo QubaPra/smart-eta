@@ -7,7 +7,7 @@
 //
 // Import with an explicit alias when referencing the monorepo subdirectory:
 //
-//	import smarteta "github.com/smart-eta/smart-eta/go"
+//	import smarteta "github.com/QubaPra/smart-eta/go"
 //
 // Instances of Estimator are not safe for concurrent use without external
 // synchronization (e.g., sync.Mutex).

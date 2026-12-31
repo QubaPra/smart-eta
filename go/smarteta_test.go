@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	smarteta "github.com/smart-eta/smart-eta/go"
+	smarteta "github.com/QubaPra/smart-eta/go"
 )
 
 type testVectorFile struct {

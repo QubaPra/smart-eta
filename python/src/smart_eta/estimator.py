@@ -47,7 +47,7 @@ class SmartETA:
         total: Total work units (e.g., file size in bytes). Must be finite and >= 0.
         start_time: Optional monotonic start timestamp (seconds). Defaults to ``time.monotonic()``.
         smoothness: Optional UI display smoothing in ``[0.0, 1.0]``.
-            ``0.0`` (default) gives maximum raw accuracy. Higher values (e.g. ``0.3``–``0.7``)
+            ``0.0`` (default) gives maximum raw accuracy. Higher values (e.g. ``0.3`` to ``0.7``)
             gently damp sudden jumps in the displayed ETA without adding steady-state lag.
         min_update_interval: Optional minimum interval (seconds) between full recalculations
             (e.g. ``0.05`` when calling ``update()`` inside a tight chunk loop). ``0.0`` updates
