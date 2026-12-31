@@ -1,0 +1,12 @@
+[package]
+name = "smart-eta"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+description = "Zero-dependency, scientifically benchmarked ETA and speed estimator for progress bars and downloads"
+license = "MIT"
+keywords = ["eta", "progress-bar", "download", "time-estimation", "cli"]
+categories = ["algorithms", "command-line-interface", "development-tools"]
+exclude = ["tests/parity_test.rs"]
+
+[dependencies]
