@@ -1,12 +1,12 @@
 # smart-eta
 
 [![CI](https://img.shields.io/github/actions/workflow/status/QubaPra/smart-eta/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/QubaPra/smart-eta/actions/workflows/ci.yml)
-[![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/QubaPra/smart-eta?label=OpenSSF%20Scorecard&logo=openssf&logoColor=white)](https://scorecard.dev/viewer/?uri=github.com/QubaPra/smart-eta)
+[![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/QubaPra/smart-eta?label=OpenSSF%20Scorecard&logo=openssf&logoColor=white)](https://github.com/QubaPra/smart-eta/actions/workflows/scorecard.yml)
 [![PyPI](https://img.shields.io/pypi/v/smart-eta?logo=pypi&logoColor=white&color=3776AB)](https://pypi.org/project/smart-eta/)
 [![npm](https://img.shields.io/npm/v/@qubapra/smart-eta?logo=npm&logoColor=white&color=CB3837)](https://www.npmjs.com/package/@qubapra/smart-eta)
 [![crates.io](https://img.shields.io/crates/v/smart-eta?logo=rust&logoColor=white&color=DEA584)](https://crates.io/crates/smart-eta)
 [![NuGet](https://img.shields.io/nuget/v/SmartEta?logo=nuget&logoColor=white&color=004880)](https://www.nuget.org/packages/SmartEta)
-[![Go](https://img.shields.io/badge/go-v1.0.0-00ADD8?logo=go&logoColor=white)](https://pkg.go.dev/github.com/QubaPra/smart-eta/go)
+[![Go](https://img.shields.io/badge/go-v1.0.1-00ADD8?logo=go&logoColor=white)](https://pkg.go.dev/github.com/QubaPra/smart-eta/go)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?logo=opensourceinitiative&logoColor=white)](https://github.com/QubaPra/smart-eta/blob/main/LICENSE)
 
 Zero-dependency, empirically tuned ETA estimator for downloads, file transfers, builds, and progress bars.
