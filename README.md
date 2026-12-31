@@ -1,15 +1,15 @@
 # smart-eta
 
 [![CI](https://github.com/QubaPra/smart-eta/actions/workflows/ci.yml/badge.svg)](https://github.com/QubaPra/smart-eta/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/QubaPra/smart-eta/blob/main/LICENSE)
 
 Zero-dependency, empirically tuned ETA estimator for downloads, file transfers, builds, and progress bars.
 
 Most progress bars estimate remaining time with `remaining / current_speed` or a single fixed-window EMA (like `tqdm`'s 3-second smoothing). On real connections, those formulas jump wildly during TCP slow-start, explode to hours during brief 5-second stalls, and lag behind when bandwidth permanently drops.
 
-`smart-eta` replaces that formula with a small, constant-memory (`O(1)`) state machine tuned and blind-tested on thousands of real-world network traces. Every language port is mathematically identical (verified to `1e-6` against [`spec/test_vectors.json`](spec/test_vectors.json)), runs in ~100 to 400 ns per update in compiled languages (~4.5 us in Python), and has zero runtime dependencies.
+`smart-eta` replaces that formula with a small, constant-memory (`O(1)`) state machine tuned and blind-tested on thousands of real-world network traces. Every language port is mathematically identical (verified to `1e-6` against [`spec/test_vectors.json`](https://github.com/QubaPra/smart-eta/blob/main/spec/test_vectors.json)), runs in ~100 to 400 ns per update in compiled languages (~4.5 us in Python), and has zero runtime dependencies.
 
-![Benchmark comparison](assets/benchmark.png)
+![Benchmark comparison](https://raw.githubusercontent.com/QubaPra/smart-eta/main/assets/benchmark.png)
 
 ## Benchmark results
 
@@ -74,14 +74,14 @@ All ports share the exact same 19 tuned constants, edge-case handling (NaN/Inf, 
 
 | Language | Directory | Notes |
 | :--- | :--- | :--- |
-| **Python** (`>=3.8`) | [`python/`](python/) | Zero deps, `__slots__`, `py.typed`, ~4.5 us/update |
-| **TypeScript / JS** | [`ts/`](ts/) | Zero deps, dual ESM + CJS build, browser & Node |
-| **Rust** (MSRV 1.70) | [`rust/`](rust/) | Zero deps, `clippy`-clean, ~117 ns/update |
-| **C#** (`netstandard2.0`) | [`csharp/`](csharp/) | Zero deps, Unity 2021+ / Godot / .NET 6-11, ~266 ns/update |
-| **Go** (`go 1.21+`) | [`go/`](go/) | Zero deps, `0 B/op`, `0 allocs/op`, ~346 ns/update |
-| **C99 & C++17** | [`c/`](c/) | Single header (`smart_eta.h`), `-fno-exceptions` / Unreal safe |
-| **Java** (`8+`) | [`java/`](java/) | Zero deps, Android API 21+ (no desugaring), ~266 ns/update |
-| **Kotlin** (KMP) | [`kotlin/`](kotlin/) | Pure Kotlin stdlib (Android, JVM, Native/iOS, JS) |
+| **Python** (`>=3.8`) | [`python/`](https://github.com/QubaPra/smart-eta/tree/main/python) | Zero deps, `__slots__`, `py.typed`, ~4.5 us/update |
+| **TypeScript / JS** | [`ts/`](https://github.com/QubaPra/smart-eta/tree/main/ts) | Zero deps, dual ESM + CJS build, browser & Node |
+| **Rust** (MSRV 1.70) | [`rust/`](https://github.com/QubaPra/smart-eta/tree/main/rust) | Zero deps, `clippy`-clean, ~117 ns/update |
+| **C#** (`netstandard2.0`) | [`csharp/`](https://github.com/QubaPra/smart-eta/tree/main/csharp) | Zero deps, Unity 2021+ / Godot / .NET 6-11, ~266 ns/update |
+| **Go** (`go 1.21+`) | [`go/`](https://github.com/QubaPra/smart-eta/tree/main/go) | Zero deps, `0 B/op`, `0 allocs/op`, ~346 ns/update |
+| **C99 & C++17** | [`c/`](https://github.com/QubaPra/smart-eta/tree/main/c) | Single header (`smart_eta.h`), `-fno-exceptions` / Unreal safe |
+| **Java** (`8+`) | [`java/`](https://github.com/QubaPra/smart-eta/tree/main/java) | Zero deps, Android API 21+ (no desugaring), ~266 ns/update |
+| **Kotlin** (KMP) | [`kotlin/`](https://github.com/QubaPra/smart-eta/tree/main/kotlin) | Pure Kotlin stdlib (Android, JVM, Native/iOS, JS) |
 
 ## Quick start by language
 
@@ -203,4 +203,4 @@ Instead of trusting a single speed window, `SmartETA` combines five small online
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/QubaPra/smart-eta/blob/main/LICENSE)
