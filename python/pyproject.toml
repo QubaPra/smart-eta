@@ -1,6 +1,6 @@
 [project]
 name = "smart-eta"
-version = "0.1.1"
+version = "1.0.0"
 description = "Zero-dependency, empirically tuned ETA and speed estimator for progress bars and downloads"
 readme = "README.md"
 authors = [{ name = "QubaPra" }]
@@ -8,7 +8,7 @@ requires-python = ">=3.8"
 license = { text = "MIT" }
 keywords = ["eta", "progress-bar", "download-speed", "remaining-time", "tqdm", "time-estimation"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
@@ -19,6 +19,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]

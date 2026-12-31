@@ -2,5 +2,5 @@
 
 from smart_eta.estimator import ETASnapshot, SmartETA
 
-__version__ = "0.1.1"
+__version__ = "1.0.0"
 __all__ = ["ETASnapshot", "SmartETA", "__version__"]
