@@ -84,7 +84,15 @@ jobs:
             exit 0
           fi
           cp ../README.md ../LICENSE .
-          cargo publish --allow-dirty
+          OUT=$(cargo publish --allow-dirty 2>&1) || {
+            echo "$OUT"
+            if echo "$OUT" | grep -q "already exists"; then
+              echo "Crate version already published; skipping."
+              exit 0
+            fi
+            exit 1
+          }
+          echo "$OUT"
 
   publish-nuget:
     runs-on: ubuntu-latest

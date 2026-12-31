@@ -24,6 +24,15 @@ Blind evaluation on 1,333 held-out real-world network traces across 8 global dat
 
 *Lower is better. MdAPE = Median Absolute Percentage Error; MALE = Mean Absolute Log Error (`|log((eta+1)/(true+1))|`).*
 
+## Install
+
+- **Python:** `pip install smart-eta`
+- **TypeScript / JS:** `npm install @qubapra/smart-eta`
+- **Rust:** `cargo add smart-eta`
+- **C# (.NET / Unity / Godot):** `dotnet add package SmartEta`
+- **Go:** `go get github.com/QubaPra/smart-eta/go`
+- **C99 / C++17 / Java / Kotlin:** Download single-file assets from [GitHub Releases](https://github.com/QubaPra/smart-eta/releases/latest)
+
 ## Drop-in with existing progress bars (Python)
 
 You do not need to replace `tqdm` or `rich`. Feed your progress into `SmartETA` and display its formatted ETA in 2 lines:
@@ -92,7 +101,7 @@ print(f"{eta.progress * 100:.1f}% | ETA: {eta.format_eta()} | {eta.format_speed(
 <summary><b>TypeScript / JavaScript</b></summary>
 
 ```ts
-import { SmartETA } from "./ts/src/index";
+import { SmartETA } from "@qubapra/smart-eta";
 
 const eta = new SmartETA(5_000_000_000, { smoothness: 0.0 });
 eta.update(50_000_000);
