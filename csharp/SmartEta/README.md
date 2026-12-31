@@ -21,8 +21,16 @@ using SmartEta;
 
 var eta = new SmartEtaEstimator(5_000_000_000.0, new SmartEtaOptions(smoothness: 0.35));
 eta.Advance(50_000_000.0);
-
 Console.WriteLine($"{eta.Progress * 100:F1}% | ETA: {eta.FormatEta()} | {eta.FormatSpeed()}");
+
+// Multi-factor (e.g. [bytes, files]) in O(K) time
+var mf = new MultiFactorEtaEstimator(new[] { totalBytes, totalFiles });
+mf.Advance(new[] { chunkBytes, filesDone });
+
+// Multi-stage pipeline or Unity asset-bundle loading
+var st = new StageEtaEstimator(new[] { 20.0, 35.0, 15.0 }, priorsAreSeconds: true);
+st.StartStage(0, downloadBytes);
+st.Update(bytesDone);
 ```
 
 ## Benchmark results

@@ -46,12 +46,51 @@ public final class SmartEtaTest {
         return s.substring(pos + 1, end);
     }
 
+    private static boolean parseBoolean(String s, int pos) {
+        if (s.startsWith("true", pos)) return true;
+        if (s.startsWith("false", pos)) return false;
+        throw new AssertionError("FAIL: expected boolean at " + pos);
+    }
+
+    private static int findMatchingBracket(String s, int openPos, char openCh, char closeCh) {
+        check(s.charAt(openPos) == openCh, "expected " + openCh);
+        int depth = 0;
+        boolean inStr = false;
+        for (int i = openPos; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '"' && (i == 0 || s.charAt(i - 1) != '\\')) {
+                inStr = !inStr;
+            } else if (!inStr) {
+                if (c == openCh) depth++;
+                else if (c == closeCh) {
+                    depth--;
+                    if (depth == 0) return i;
+                }
+            }
+        }
+        throw new AssertionError("FAIL: unmatched " + openCh);
+    }
+
+    private static double[] parseDoubleArray(String s, int openPos) {
+        int closePos = findMatchingBracket(s, openPos, '[', ']');
+        String inner = s.substring(openPos + 1, closePos).trim();
+        if (inner.isEmpty()) return new double[0];
+        String[] parts = inner.split(",");
+        double[] out = new double[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            out[i] = Double.parseDouble(parts[i].trim());
+        }
+        return out;
+    }
+
     private static void testParitySpecVectors() throws Exception {
         String json = new String(
                 Files.readAllBytes(Paths.get("../spec/test_vectors.json")),
                 StandardCharsets.UTF_8);
-        int cur = 0;
-        int end = json.length();
+        int casesStart = findKey(json, 0, json.length(), "cases");
+        check(casesStart >= 0, "cases key");
+        int end = findMatchingBracket(json, casesStart, '[', ']');
+        int cur = casesStart + 1;
         int cases = 0;
         int steps = 0;
 
@@ -65,7 +104,7 @@ public final class SmartEtaTest {
             int smP = findKey(json, stP, end, "smoothness");
             int miP = findKey(json, smP, end, "min_update_interval");
             int stepsP = findKey(json, miP, end, "steps");
-            int arrEnd = json.indexOf(']', stepsP);
+            int arrEnd = findMatchingBracket(json, stepsP, '[', ']');
             check(arrEnd > stepsP, "steps array end");
 
             SmartEta.Options opts = new SmartEta.Options()
@@ -106,6 +145,303 @@ public final class SmartEtaTest {
         }
         check(cases == 6 && steps > 50, "all 6 spec cases parsed");
         System.out.printf(Locale.ROOT, "  [PASS] java_exact_1_to_1_parity (%d cases, %d steps)%n", cases, steps);
+        passed++;
+    }
+
+    private static void testMultiFactorParitySpecVectors() throws Exception {
+        String json = new String(
+                Files.readAllBytes(Paths.get("../spec/test_vectors.json")),
+                StandardCharsets.UTF_8);
+        int sectionStart = findKey(json, 0, json.length(), "multifactor_cases");
+        check(sectionStart >= 0, "multifactor_cases key");
+        int end = findMatchingBracket(json, sectionStart, '[', ']');
+        int cur = sectionStart + 1;
+        int cases = 0;
+        int steps = 0;
+
+        while (cur < end) {
+            int nameP = findKey(json, cur, end, "name");
+            if (nameP < 0) break;
+            String name = parseString(json, nameP);
+
+            int totalsP = findKey(json, nameP, end, "totals");
+            double[] totals = parseDoubleArray(json, totalsP);
+            int smP = findKey(json, totalsP, end, "smoothness");
+            int stP = findKey(json, smP, end, "start_time");
+            int stepsP = findKey(json, stP, end, "steps");
+            int arrEnd = findMatchingBracket(json, stepsP, '[', ']');
+
+            MultiFactorEta.Options opts = new MultiFactorEta.Options()
+                    .smoothness(parseDouble(json, smP))
+                    .startTime(parseDouble(json, stP));
+            MultiFactorEta eta = new MultiFactorEta(totals, opts);
+
+            int sc = stepsP + 1;
+            while (sc < arrEnd) {
+                int objStart = json.indexOf('{', sc);
+                if (objStart < 0 || objStart >= arrEnd) break;
+                int objEnd = findMatchingBracket(json, objStart, '{', '}');
+
+                int compP = findKey(json, objStart, objEnd, "completed");
+                int tsP = findKey(json, compP, objEnd, "timestamp");
+                int expP = findKey(json, tsP, objEnd, "expected_eta");
+                int fmtP = findKey(json, expP, objEnd, "expected_formatted");
+
+                double[] completed = parseDoubleArray(json, compP);
+                double ts = parseDouble(json, tsP);
+                String wantFmt = parseString(json, fmtP);
+
+                Double gotEta = eta.update(completed, ts);
+                if (json.startsWith("null", expP)) {
+                    check(gotEta == null, name + " t=" + ts + " expected null");
+                } else {
+                    double wantEta = parseDouble(json, expP);
+                    check(gotEta != null && Math.abs(gotEta - wantEta) <= 1e-6,
+                            name + " t=" + ts + " got=" + gotEta + " want=" + wantEta);
+                }
+
+                String gotFmt = eta.formatEta();
+                check(wantFmt.equals(gotFmt),
+                        name + " t=" + ts + " fmt got=" + gotFmt + " want=" + wantFmt);
+                steps++;
+                sc = objEnd + 1;
+            }
+            cases++;
+            cur = arrEnd + 1;
+        }
+        check(cases == 3 && steps == 22, "all 3 multifactor cases parsed");
+        System.out.printf(Locale.ROOT, "  [PASS] java_multifactor_parity (%d cases, %d steps)%n", cases, steps);
+        passed++;
+    }
+
+    private static void testStageParitySpecVectors() throws Exception {
+        String json = new String(
+                Files.readAllBytes(Paths.get("../spec/test_vectors.json")),
+                StandardCharsets.UTF_8);
+        int sectionStart = findKey(json, 0, json.length(), "stage_cases");
+        check(sectionStart >= 0, "stage_cases key");
+        int end = findMatchingBracket(json, sectionStart, '[', ']');
+        int cur = sectionStart + 1;
+        int cases = 0;
+        int steps = 0;
+
+        while (cur < end) {
+            int nameP = findKey(json, cur, end, "name");
+            if (nameP < 0) break;
+            String name = parseString(json, nameP);
+
+            int priorsP = findKey(json, nameP, end, "priors");
+            double[] priors = parseDoubleArray(json, priorsP);
+            int secP = findKey(json, priorsP, end, "priors_are_seconds");
+            boolean priorsAreSeconds = parseBoolean(json, secP);
+            int smP = findKey(json, secP, end, "smoothness");
+            int stepsP = findKey(json, smP, end, "steps");
+            int arrEnd = findMatchingBracket(json, stepsP, '[', ']');
+
+            StageEta.Options opts = new StageEta.Options()
+                    .priorsAreSeconds(priorsAreSeconds)
+                    .smoothness(parseDouble(json, smP));
+            StageEta eta = new StageEta(priors, opts);
+
+            int sc = stepsP + 1;
+            while (sc < arrEnd) {
+                int objStart = json.indexOf('{', sc);
+                if (objStart < 0 || objStart >= arrEnd) break;
+                int objEnd = findMatchingBracket(json, objStart, '{', '}');
+
+                int actP = findKey(json, objStart, objEnd, "action");
+                String action = parseString(json, actP);
+                int tsP = findKey(json, objStart, objEnd, "timestamp");
+                double ts = parseDouble(json, tsP);
+
+                Double gotEta;
+                if ("start".equals(action)) {
+                    int idxP = findKey(json, objStart, objEnd, "index");
+                    int totP = findKey(json, objStart, objEnd, "total");
+                    int index = (int) parseDouble(json, idxP);
+                    double total = parseDouble(json, totP);
+                    eta.startStage(index, total, ts);
+                    sc = objEnd + 1;
+                    continue;
+                } else if ("update".equals(action)) {
+                    int compP = findKey(json, objStart, objEnd, "completed");
+                    double completed = parseDouble(json, compP);
+                    gotEta = eta.update(completed, ts);
+                } else if ("finish".equals(action)) {
+                    eta.finishStage(ts);
+                    gotEta = eta.getEtaSeconds();
+                } else {
+                    throw new AssertionError("FAIL: unknown action " + action);
+                }
+
+                int expP = findKey(json, objStart, objEnd, "expected_eta");
+                int fmtP = findKey(json, objStart, objEnd, "expected_formatted");
+                String wantFmt = parseString(json, fmtP);
+
+                if (json.startsWith("null", expP)) {
+                    check(gotEta == null, name + " t=" + ts + " expected null");
+                } else {
+                    double wantEta = parseDouble(json, expP);
+                    check(gotEta != null && Math.abs(gotEta - wantEta) <= 1e-6,
+                            name + " t=" + ts + " got=" + gotEta + " want=" + wantEta);
+                }
+
+                String gotFmt = eta.formatEta();
+                check(wantFmt.equals(gotFmt),
+                        name + " t=" + ts + " fmt got=" + gotFmt + " want=" + wantFmt);
+                steps++;
+                sc = objEnd + 1;
+            }
+            cases++;
+            cur = arrEnd + 1;
+        }
+        check(cases == 3 && steps == 26, "all 3 stage cases parsed");
+        System.out.printf(Locale.ROOT, "  [PASS] java_stage_parity (%d cases, %d steps)%n", cases, steps);
+        passed++;
+    }
+
+    private static void testMultiFactorLifecycle() throws Exception {
+        // Validation
+        boolean threw = false;
+        try {
+            new MultiFactorEta(new double[0]);
+        } catch (IllegalArgumentException e) {
+            threw = true;
+        }
+        check(threw, "empty totals throws");
+
+        threw = false;
+        try {
+            new MultiFactorEta(new double[]{100.0, -1.0});
+        } catch (IllegalArgumentException e) {
+            threw = true;
+        }
+        check(threw, "negative total throws");
+
+        threw = false;
+        try {
+            new MultiFactorEta(new double[]{100.0}, new MultiFactorEta.Options().smoothness(1.5));
+        } catch (IllegalArgumentException e) {
+            threw = true;
+        }
+        check(threw, "invalid smoothness throws");
+
+        // Pause/resume, advance, predict, setTotals, stall, reset
+        MultiFactorEta mf = new MultiFactorEta(
+                new double[]{100.0, 200.0},
+                new MultiFactorEta.Options().startTime(0.0));
+        check(mf.getEtaSeconds() == null && !mf.isDone() && !mf.isPaused() && !mf.isStalled(), "initial state");
+        Double e1 = mf.update(new double[]{10.0, 20.0}, 2.0);
+        check(e1 != null && Math.abs(e1 - 18.0) < 1e-6, "first update");
+        check(Math.abs(mf.getProgress() - 0.1) < 1e-9, "progress");
+        check(Math.abs(mf.getElapsed() - 2.0) < 1e-9, "elapsed");
+
+        // Predict decays smoothly without mutating state
+        Double p1 = mf.predict(4.0);
+        check(p1 != null && Math.abs(p1 - 16.0) < 1e-6, "predict 4.0");
+        check(Math.abs(mf.getEtaSeconds() - 18.0) < 1e-6, "predict side-effect free");
+
+        // Pause/resume preserves effective clock
+        mf.pause(2.0);
+        check(mf.isPaused(), "isPaused true");
+        mf.resume(12.0);
+        check(!mf.isPaused(), "isPaused false");
+        Double e2 = mf.advance(new double[]{10.0, 20.0}, 14.0);
+        check(e2 != null && Math.abs(e2 - 16.0) < 1e-6, "advance after pause/resume");
+
+        // Stall detection
+        mf.update(new double[]{20.0, 40.0}, 17.0);
+        check(mf.isStalled(), "stalled after 3s with zero delta");
+
+        // Dynamic setTotals
+        mf.setTotals(new double[]{200.0, 400.0});
+        check(mf.getWeights().length == 2 && mf.getDimensionCount() == 2, "weights and dim count");
+        check(!mf.isDone(), "not done after doubling totals");
+
+        // Complete
+        Double doneEta = mf.update(new double[]{200.0, 400.0}, 25.0);
+        check(doneEta != null && doneEta == 0.0 && mf.isDone() && !mf.isStalled(), "completed");
+        check(Double.valueOf(0.0).equals(mf.predict(30.0)), "predict when done");
+
+        // Reset
+        mf.reset(new double[]{50.0}, new double[]{25.0}, 10.0);
+        check(mf.getDimensionCount() == 1 && Math.abs(mf.getProgress() - 0.5) < 1e-9 && !mf.isDone(), "reset");
+
+        // Monotonic clock smoke test
+        MultiFactorEta mono = new MultiFactorEta(new double[]{100.0, 100.0});
+        Thread.sleep(15);
+        Double em = mono.advance(new double[]{10.0, 10.0});
+        check(em != null && em > 0.0, "monotonic multifactor advance");
+
+        System.out.println("  [PASS] java_multifactor_lifecycle");
+        passed++;
+    }
+
+    private static void testStageLifecycle() throws Exception {
+        // Validation
+        boolean threw = false;
+        try {
+            new StageEta(new double[0]);
+        } catch (IllegalArgumentException e) {
+            threw = true;
+        }
+        check(threw, "empty priors throws");
+
+        StageEta st = new StageEta(
+                new double[]{10.0, 20.0},
+                new StageEta.Options().priorsAreSeconds(true).smoothness(0.0).startTime(0.0));
+        check(st.getStageIndex() == -1 && st.getStageCount() == 2 && !st.isDone(), "initial stage state");
+
+        threw = false;
+        try {
+            st.update(10.0, 1.0);
+        } catch (IllegalStateException e) {
+            threw = true;
+        }
+        check(threw, "update without active stage throws");
+
+        st.startStage(0, 100.0, 0.0);
+        check(st.getStageIndex() == 0, "stage 0 active");
+        Double e1 = st.update(50.0, 5.0);
+        check(e1 != null && e1 > 0.0 && st.getStageEtaSeconds() != null, "stage 0 update");
+        check(Math.abs(st.getProgress() - (5.0 / 30.0)) < 1e-9, "weighted progress");
+
+        // Dynamic stage total and advance
+        st.setStageTotal(200.0);
+        Double e2 = st.advance(50.0, 10.0);
+        check(e2 != null && e2 > 0.0, "stage 0 advance after setStageTotal");
+
+        // Predict
+        Double p = st.predict(12.0);
+        check(p != null && p >= 0.0, "stage predict");
+
+        // Pause / resume
+        st.pause(12.0);
+        check(st.isPaused(), "stage paused");
+        st.resume(22.0);
+        check(!st.isPaused(), "stage resumed");
+
+        // Auto-finish stage 0 on startStage(1)
+        st.startStage(1, 100.0, 30.0);
+        check(st.getStageIndex() == 1, "stage 1 active");
+        Double[] durs = st.getStageDurations();
+        check(durs.length == 2 && durs[0] != null && Math.abs(durs[0] - 20.0) < 1e-6 && durs[1] == null,
+                "stage 0 duration excludes 10s pause");
+
+        st.update(100.0, 50.0);
+        st.finishStage(50.0);
+        check(st.isDone() && Double.valueOf(0.0).equals(st.getEtaSeconds())
+                && Double.valueOf(0.0).equals(st.predict(60.0)), "all stages done");
+        check(Math.abs(st.getProgress() - 1.0) < 1e-9, "progress 1.0");
+
+        // Monotonic clock smoke test
+        StageEta mono = new StageEta(new double[]{1.0, 1.0});
+        mono.startStage(0, 100.0);
+        Thread.sleep(15);
+        Double em = mono.advance(20.0);
+        check(em != null && em > 0.0, "monotonic stage advance");
+
+        System.out.println("  [PASS] java_stage_lifecycle");
         passed++;
     }
 
@@ -245,9 +581,13 @@ public final class SmartEtaTest {
 
     public static void main(String[] args) throws Exception {
         testParitySpecVectors();
+        testMultiFactorParitySpecVectors();
+        testStageParitySpecVectors();
         testValidationAndAtomicReset();
         testMonotonicClockAndEdgeCases();
         testLocaleInvariantFormattingAndSnapshot();
+        testMultiFactorLifecycle();
+        testStageLifecycle();
         testPerf();
         System.out.printf(Locale.ROOT, "%nAll %d Java tests passed!%n", passed);
     }

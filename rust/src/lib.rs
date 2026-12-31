@@ -14,6 +14,12 @@
 //! println!("{:.1}% | ETA: {}", eta.progress() * 100.0, eta.format_eta());
 //! ```
 
+mod multifactor;
+mod stage;
+
+pub use multifactor::{MultiFactorEta, MultiFactorEtaOptions};
+pub use stage::{StageEta, StageEtaOptions};
+
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -42,32 +48,53 @@ const STALL_BETA: f64 = 2.1296;
 const STALL_DUTY_WEIGHT: f64 = 0.2832;
 const JENSEN_BOOST: f64 = 0.0384;
 
-/// Validation errors returned by [`SmartEta::try_new`] and [`SmartEta::try_reset`].
+/// Validation and runtime errors returned by `SmartEta`, `MultiFactorEta`, and `StageEta`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmartEtaError {
-    /// `total` must be finite and `>= 0.0`.
+    /// `total` must be finite and `>= 0.0` (or `> 0.0` for `MultiFactorEta`).
     InvalidTotal,
     /// `start_time` must be finite.
     InvalidStartTime,
-    /// `smoothness` must be finite.
+    /// `smoothness` must be finite (and in `[0.0, 1.0]` for `MultiFactorEta` / `StageEta`).
     InvalidSmoothness,
     /// `min_update_interval` must be finite and `>= 0.0`.
     InvalidMinUpdateInterval,
     /// `initial` must be finite and `>= 0.0`.
     InvalidInitial,
+    /// Dimensions or stages slice must contain at least one element.
+    EmptyDimensions,
+    /// Input slice length does not match configured dimension count.
+    DimensionMismatch,
+    /// `timestamp` must be finite.
+    InvalidTimestamp,
+    /// Progress or delta value must be finite and `>= 0.0`.
+    InvalidValue,
+    /// Stage prior must be finite and `> 0.0`.
+    InvalidPrior,
+    /// Stage index is out of bounds.
+    InvalidStageIndex,
+    /// No active stage; call `start_stage` first.
+    NoActiveStage,
 }
 
 impl fmt::Display for SmartEtaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidTotal => f.write_str("total must be finite and >= 0"),
+            Self::InvalidTotal => f.write_str("total must be finite and valid"),
             Self::InvalidStartTime => f.write_str("start_time must be finite"),
-            Self::InvalidSmoothness => f.write_str("smoothness must be finite"),
+            Self::InvalidSmoothness => f.write_str("smoothness must be finite and valid"),
             Self::InvalidMinUpdateInterval => {
                 f.write_str("min_update_interval must be finite and >= 0")
             }
             Self::InvalidInitial => f.write_str("initial must be finite and >= 0"),
+            Self::EmptyDimensions => f.write_str("must contain at least one dimension or stage"),
+            Self::DimensionMismatch => f.write_str("slice length must match dimension count"),
+            Self::InvalidTimestamp => f.write_str("timestamp must be finite"),
+            Self::InvalidValue => f.write_str("value must be finite and >= 0"),
+            Self::InvalidPrior => f.write_str("each prior must be finite and > 0"),
+            Self::InvalidStageIndex => f.write_str("stage index out of bounds"),
+            Self::NoActiveStage => f.write_str("no active stage; call start_stage() first"),
         }
     }
 }

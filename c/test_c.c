@@ -51,7 +51,61 @@ static void parse_string(const char *p, char *out, size_t cap) {
     out[i] = '\0';
 }
 
-static void test_parity_spec_vectors(void) {
+static size_t parse_double_array(const char *p, double *out, size_t max_n) {
+    p = skip_ws(p);
+    ASSERT(*p == '[', "expected '['");
+    p++;
+    size_t count = 0;
+    while (*p) {
+        p = skip_ws(p);
+        if (*p == ']') break;
+        ASSERT(count < max_n, "array capacity exceeded");
+        char *endp = NULL;
+        out[count++] = strtod(p, &endp);
+        ASSERT(endp != p, "failed to parse double in array");
+        p = skip_ws(endp);
+        if (*p == ',') p++;
+    }
+    return count;
+}
+
+static const char *find_matching_bracket(const char *open_p, const char *end) {
+    ASSERT(open_p && *open_p == '[', "expected '['");
+    int depth = 0;
+    bool in_str = false;
+    for (const char *p = open_p; p < end; p++) {
+        if (*p == '"' && (p == open_p || *(p - 1) != '\\')) {
+            in_str = !in_str;
+        } else if (!in_str) {
+            if (*p == '[') depth++;
+            else if (*p == ']') {
+                depth--;
+                if (depth == 0) return p;
+            }
+        }
+    }
+    return NULL;
+}
+
+static const char *find_matching_brace(const char *open_p, const char *end) {
+    ASSERT(open_p && *open_p == '{', "expected '{'");
+    int depth = 0;
+    bool in_str = false;
+    for (const char *p = open_p; p < end; p++) {
+        if (*p == '"' && (p == open_p || *(p - 1) != '\\')) {
+            in_str = !in_str;
+        } else if (!in_str) {
+            if (*p == '{') depth++;
+            else if (*p == '}') {
+                depth--;
+                if (depth == 0) return p;
+            }
+        }
+    }
+    return NULL;
+}
+
+static char *load_spec_vectors(size_t *out_len) {
     FILE *f = fopen("../spec/test_vectors.json", "rb");
     ASSERT(f != NULL, "could not open ../spec/test_vectors.json");
     fseek(f, 0, SEEK_END);
@@ -62,23 +116,35 @@ static void test_parity_spec_vectors(void) {
     size_t nread = fread(buf, 1, (size_t)sz, f);
     buf[nread] = '\0';
     fclose(f);
+    if (out_len) *out_len = nread;
+    return buf;
+}
 
-    const char *cur = buf;
+static void test_parity_spec_vectors(void) {
+    size_t nread = 0;
+    char *buf = load_spec_vectors(&nread);
     const char *end = buf + nread;
+
+    const char *cases_arr = find_key(buf, end, "cases");
+    ASSERT(cases_arr && *cases_arr == '[', "expected cases array");
+    const char *cases_end = find_matching_bracket(cases_arr, end);
+    ASSERT(cases_end != NULL, "cases end");
+
+    const char *cur = cases_arr;
     int case_count = 0;
     int step_count = 0;
 
-    while (cur < end) {
-        const char *name_p = find_key(cur, end, "name");
+    while (cur < cases_end) {
+        const char *name_p = find_key(cur, cases_end, "name");
         if (!name_p) break;
         char name[64];
         parse_string(name_p, name, sizeof(name));
 
-        const char *tot_p = find_key(name_p, end, "total");
-        const char *st_p = find_key(tot_p, end, "start_time");
-        const char *sm_p = find_key(st_p, end, "smoothness");
-        const char *mi_p = find_key(sm_p, end, "min_update_interval");
-        const char *steps_p = find_key(mi_p, end, "steps");
+        const char *tot_p = find_key(name_p, cases_end, "total");
+        const char *st_p = find_key(tot_p, cases_end, "start_time");
+        const char *sm_p = find_key(st_p, cases_end, "smoothness");
+        const char *mi_p = find_key(sm_p, cases_end, "min_update_interval");
+        const char *steps_p = find_key(mi_p, cases_end, "steps");
         ASSERT(steps_p && *steps_p == '[', "expected steps array");
 
         smart_eta_options opts = smart_eta_default_options();
@@ -89,7 +155,7 @@ static void test_parity_spec_vectors(void) {
         smart_eta_t est;
         ASSERT(smart_eta_init(&est, parse_double(tot_p), &opts) == SMART_ETA_OK, "init");
 
-        const char *arr_end = strchr(steps_p, ']');
+        const char *arr_end = find_matching_bracket(steps_p, cases_end);
         ASSERT(arr_end != NULL, "steps end");
         const char *sc = steps_p;
         while (sc < arr_end) {
@@ -133,6 +199,270 @@ static void test_parity_spec_vectors(void) {
     free(buf);
     ASSERT(case_count == 6 && step_count > 50, "parsed all 6 spec cases");
     printf("  [PASS] c99_exact_1_to_1_parity (%d cases, %d steps)\n", case_count, step_count);
+    g_passed++;
+}
+
+static void test_multifactor_spec_vectors(void) {
+    size_t nread = 0;
+    char *buf = load_spec_vectors(&nread);
+    const char *end = buf + nread;
+
+    const char *mf_arr = find_key(buf, end, "multifactor_cases");
+    ASSERT(mf_arr && *mf_arr == '[', "expected multifactor_cases array");
+    const char *mf_end = find_matching_bracket(mf_arr, end);
+    ASSERT(mf_end != NULL, "multifactor_cases end");
+
+    const char *cur = mf_arr;
+    int case_count = 0;
+    int step_count = 0;
+
+    while (cur < mf_end) {
+        const char *name_p = find_key(cur, mf_end, "name");
+        if (!name_p) break;
+        char name[64];
+        parse_string(name_p, name, sizeof(name));
+
+        const char *totals_p = find_key(name_p, mf_end, "totals");
+        const char *sm_p = find_key(totals_p, mf_end, "smoothness");
+        const char *st_p = find_key(sm_p, mf_end, "start_time");
+        const char *steps_p = find_key(st_p, mf_end, "steps");
+        ASSERT(steps_p && *steps_p == '[', "expected mf steps array");
+
+        double totals[SMART_ETA_MAX_FACTORS];
+        size_t k = parse_double_array(totals_p, totals, SMART_ETA_MAX_FACTORS);
+
+        smart_eta_mf_options opts = smart_eta_mf_default_options();
+        opts.smoothness = parse_double(sm_p);
+        opts.start_time = parse_double(st_p);
+
+        smart_eta_mf_t est;
+        ASSERT(smart_eta_mf_init(&est, totals, k, &opts) == SMART_ETA_OK, "mf init");
+
+        const char *arr_end = find_matching_bracket(steps_p, mf_end);
+        ASSERT(arr_end != NULL, "mf steps end");
+        const char *sc = steps_p;
+        while (sc < arr_end) {
+            const char *comp_p = find_key(sc, arr_end, "completed");
+            if (!comp_p) break;
+            const char *ts_p = find_key(comp_p, arr_end, "timestamp");
+            const char *exp_p = find_key(ts_p, arr_end, "expected_eta");
+            const char *fmt_p = find_key(exp_p, arr_end, "expected_formatted");
+            ASSERT(fmt_p != NULL, "mf expected_formatted");
+
+            double completed[SMART_ETA_MAX_FACTORS];
+            size_t ck = parse_double_array(comp_p, completed, SMART_ETA_MAX_FACTORS);
+            ASSERT(ck == k, "mf completed length");
+            double timestamp = parse_double(ts_p);
+            char expected_fmt[64];
+            parse_string(fmt_p, expected_fmt, sizeof(expected_fmt));
+
+            double got_eta = 0.0;
+            bool has_eta = smart_eta_mf_update(&est, completed, k, timestamp, &got_eta);
+            if (strncmp(exp_p, "null", 4) == 0) {
+                ASSERT(!has_eta, "mf expected null eta");
+            } else {
+                double want_eta = parse_double(exp_p);
+                if (!has_eta || fabs(got_eta - want_eta) > 1e-6) {
+                    fprintf(stderr, "MF Case %s t=%g: got=%.9f want=%.9f\n", name, timestamp, got_eta, want_eta);
+                    exit(1);
+                }
+            }
+
+            char got_fmt[48];
+            smart_eta_mf_format_eta(&est, got_fmt, sizeof(got_fmt));
+            if (strcmp(got_fmt, expected_fmt) != 0) {
+                fprintf(stderr, "MF Case %s t=%g: fmt got='%s' want='%s'\n", name, timestamp, got_fmt, expected_fmt);
+                exit(1);
+            }
+            step_count++;
+            sc = fmt_p + 1;
+        }
+        case_count++;
+        cur = arr_end + 1;
+    }
+
+    free(buf);
+    ASSERT(case_count == 3 && step_count == 22, "parsed all 3 multifactor_cases");
+    printf("  [PASS] c99_multifactor_parity (%d cases, %d steps)\n", case_count, step_count);
+    g_passed++;
+}
+
+static void test_stage_spec_vectors(void) {
+    size_t nread = 0;
+    char *buf = load_spec_vectors(&nread);
+    const char *end = buf + nread;
+
+    const char *st_arr = find_key(buf, end, "stage_cases");
+    ASSERT(st_arr && *st_arr == '[', "expected stage_cases array");
+    const char *st_end = find_matching_bracket(st_arr, end);
+    ASSERT(st_end != NULL, "stage_cases end");
+
+    const char *cur = st_arr;
+    int case_count = 0;
+    int step_count = 0;
+
+    while (cur < st_end) {
+        const char *name_p = find_key(cur, st_end, "name");
+        if (!name_p) break;
+        char name[64];
+        parse_string(name_p, name, sizeof(name));
+
+        const char *priors_p = find_key(name_p, st_end, "priors");
+        const char *pas_p = find_key(priors_p, st_end, "priors_are_seconds");
+        const char *sm_p = find_key(pas_p, st_end, "smoothness");
+        const char *steps_p = find_key(sm_p, st_end, "steps");
+        ASSERT(steps_p && *steps_p == '[', "expected stage steps array");
+
+        double priors[SMART_ETA_MAX_STAGES];
+        size_t m = parse_double_array(priors_p, priors, SMART_ETA_MAX_STAGES);
+
+        smart_eta_stage_options opts = smart_eta_stage_default_options();
+        opts.priors_are_seconds = (strncmp(pas_p, "true", 4) == 0);
+        opts.smoothness = parse_double(sm_p);
+
+        smart_eta_stage_t est;
+        ASSERT(smart_eta_stage_init(&est, priors, m, &opts) == SMART_ETA_OK, "stage init");
+
+        const char *arr_end = find_matching_bracket(steps_p, st_end);
+        ASSERT(arr_end != NULL, "stage steps end");
+        const char *sc = steps_p;
+        while (sc < arr_end) {
+            const char *obj_open = strchr(sc, '{');
+            if (!obj_open || obj_open >= arr_end) break;
+            const char *obj_end = find_matching_brace(obj_open, arr_end);
+            ASSERT(obj_end != NULL, "stage step obj end");
+
+            const char *act_p = find_key(obj_open, obj_end, "action");
+            ASSERT(act_p != NULL, "stage action");
+            char action[32];
+            parse_string(act_p, action, sizeof(action));
+
+            const char *ts_p = find_key(obj_open, obj_end, "timestamp");
+            double timestamp = parse_double(ts_p);
+
+            if (strcmp(action, "start") == 0) {
+                const char *idx_p = find_key(obj_open, obj_end, "index");
+                const char *tot_p = find_key(obj_open, obj_end, "total");
+                size_t idx = (size_t)strtol(idx_p, NULL, 10);
+                double total = parse_double(tot_p);
+                ASSERT(smart_eta_stage_start(&est, idx, total, 0.0, timestamp) == SMART_ETA_OK, "stage start");
+            } else if (strcmp(action, "update") == 0) {
+                const char *comp_p = find_key(obj_open, obj_end, "completed");
+                const char *exp_p = find_key(obj_open, obj_end, "expected_eta");
+                const char *fmt_p = find_key(obj_open, obj_end, "expected_formatted");
+                double completed = parse_double(comp_p);
+                char expected_fmt[64];
+                parse_string(fmt_p, expected_fmt, sizeof(expected_fmt));
+
+                double got_eta = 0.0;
+                bool has_eta = smart_eta_stage_update(&est, completed, timestamp, &got_eta);
+                double want_eta = parse_double(exp_p);
+                if (!has_eta || fabs(got_eta - want_eta) > 1e-6) {
+                    fprintf(stderr, "Stage Case %s t=%g: got=%.9f want=%.9f\n", name, timestamp, got_eta, want_eta);
+                    exit(1);
+                }
+                char got_fmt[48];
+                smart_eta_stage_format_eta(&est, got_fmt, sizeof(got_fmt));
+                if (strcmp(got_fmt, expected_fmt) != 0) {
+                    fprintf(stderr, "Stage Case %s t=%g: fmt got='%s' want='%s'\n", name, timestamp, got_fmt, expected_fmt);
+                    exit(1);
+                }
+            } else if (strcmp(action, "finish") == 0) {
+                const char *exp_p = find_key(obj_open, obj_end, "expected_eta");
+                const char *fmt_p = find_key(obj_open, obj_end, "expected_formatted");
+                smart_eta_stage_finish(&est, timestamp);
+                double got_eta = 0.0;
+                bool has_eta = smart_eta_stage_eta_seconds(&est, &got_eta);
+                double want_eta = parse_double(exp_p);
+                if (!has_eta || fabs(got_eta - want_eta) > 1e-6) {
+                    fprintf(stderr, "Stage Finish %s t=%g: got=%.9f want=%.9f\n", name, timestamp, got_eta, want_eta);
+                    exit(1);
+                }
+                char expected_fmt[64];
+                parse_string(fmt_p, expected_fmt, sizeof(expected_fmt));
+                char got_fmt[48];
+                smart_eta_stage_format_eta(&est, got_fmt, sizeof(got_fmt));
+                if (strcmp(got_fmt, expected_fmt) != 0) {
+                    fprintf(stderr, "Stage Finish %s t=%g: fmt got='%s' want='%s'\n", name, timestamp, got_fmt, expected_fmt);
+                    exit(1);
+                }
+                ASSERT(smart_eta_stage_is_done(&est), "stage done after finish");
+            }
+            step_count++;
+            sc = obj_end + 1;
+        }
+        case_count++;
+        cur = arr_end + 1;
+    }
+
+    free(buf);
+    ASSERT(case_count == 3 && step_count == 36, "parsed all 3 stage_cases");
+    printf("  [PASS] c99_stage_parity (%d cases, %d steps)\n", case_count, step_count);
+    g_passed++;
+}
+
+static void test_multifactor_and_stage_lifecycle(void) {
+    /* MultiFactor lifecycle: validation, advance, predict, pause/resume, set_totals */
+    smart_eta_mf_t mf;
+    double bad_tot[2] = {100.0, 0.0};
+    double tot[2] = {100.0, 200.0};
+    ASSERT(smart_eta_mf_init(NULL, tot, 2, NULL) == SMART_ETA_ERR_NULL_PTR, "mf null");
+    ASSERT(smart_eta_mf_init(&mf, tot, 0, NULL) == SMART_ETA_ERR_INVALID_COUNT, "mf k=0");
+    ASSERT(smart_eta_mf_init(&mf, bad_tot, 2, NULL) == SMART_ETA_ERR_INVALID_TOTAL, "mf zero total");
+    ASSERT(smart_eta_mf_init(&mf, tot, 2, NULL) == SMART_ETA_OK, "mf ok");
+
+    double d1[2] = {25.0, 50.0};
+    double eta1 = 0.0;
+    ASSERT(smart_eta_mf_advance(&mf, d1, 2, 2.0, &eta1) && eta1 > 0.0, "mf advance");
+    ASSERT(fabs(smart_eta_mf_progress(&mf) - 0.25) < 1e-9, "mf progress");
+
+    double pred = 0.0;
+    ASSERT(smart_eta_mf_predict(&mf, 3.0, &pred) && fabs(pred - (eta1 - 1.0)) < 1e-9, "mf predict");
+
+    smart_eta_mf_pause(&mf, 4.0);
+    ASSERT(smart_eta_mf_is_paused(&mf), "mf paused");
+    double pred_paused = 0.0;
+    ASSERT(smart_eta_mf_predict(&mf, 100.0, &pred_paused) && fabs(pred_paused - (eta1 - 2.0)) < 1e-9, "mf predict paused");
+    smart_eta_mf_resume(&mf, 14.0);
+    ASSERT(!smart_eta_mf_is_paused(&mf), "mf resumed");
+
+    double new_tot[2] = {200.0, 400.0};
+    ASSERT(smart_eta_mf_set_totals(&mf, new_tot, 2) == SMART_ETA_OK, "mf set_totals");
+    ASSERT(fabs(smart_eta_mf_progress(&mf) - 0.125) < 1e-9, "mf progress after set_totals");
+
+    /* Stage lifecycle: validation, advance, predict, pause/resume, set_total, finish */
+    smart_eta_stage_t st;
+    double priors[2] = {10.0, 20.0};
+    double bad_priors[2] = {10.0, -1.0};
+    ASSERT(smart_eta_stage_init(NULL, priors, 2, NULL) == SMART_ETA_ERR_NULL_PTR, "stage null");
+    ASSERT(smart_eta_stage_init(&st, priors, 0, NULL) == SMART_ETA_ERR_INVALID_COUNT, "stage m=0");
+    ASSERT(smart_eta_stage_init(&st, bad_priors, 2, NULL) == SMART_ETA_ERR_INVALID_PRIOR, "stage bad prior");
+
+    smart_eta_stage_options sopts = smart_eta_stage_default_options();
+    sopts.priors_are_seconds = true;
+    ASSERT(smart_eta_stage_init(&st, priors, 2, &sopts) == SMART_ETA_OK, "stage ok");
+    ASSERT(smart_eta_stage_set_total(&st, 50.0) == SMART_ETA_ERR_NO_ACTIVE_STAGE, "stage set_total no active");
+    ASSERT(smart_eta_stage_start(&st, 5, 100.0, 0.0, 0.0) == SMART_ETA_ERR_INVALID_STAGE_INDEX, "stage bad idx");
+    ASSERT(smart_eta_stage_start(&st, 0, 100.0, 0.0, 0.0) == SMART_ETA_OK, "stage start 0");
+
+    double seta = 0.0;
+    ASSERT(smart_eta_stage_advance(&st, 50.0, 5.0, &seta) && seta > 0.0, "stage advance");
+    ASSERT(smart_eta_stage_set_total(&st, 200.0) == SMART_ETA_OK, "stage set_total");
+
+    smart_eta_stage_pause(&st, 6.0);
+    ASSERT(smart_eta_stage_is_paused(&st), "stage paused");
+    double spred = 0.0;
+    ASSERT(smart_eta_stage_predict(&st, 50.0, &spred) && spred > 0.0, "stage predict paused");
+    smart_eta_stage_resume(&st, 16.0);
+    ASSERT(!smart_eta_stage_is_paused(&st), "stage resumed");
+
+    ASSERT(smart_eta_stage_start(&st, 1, 100.0, 0.0, 20.0) == SMART_ETA_OK, "stage start 1");
+    ASSERT(st.has_stage_duration[0] && fabs(st.stage_durations[0] - 10.0) < 1e-9, "stage 0 dur excludes pause");
+    ASSERT(smart_eta_stage_update(&st, 100.0, 40.0, &seta) && fabs(seta) < 1e-9, "stage 1 done");
+    smart_eta_stage_finish(&st, 40.0);
+    ASSERT(smart_eta_stage_is_done(&st) && fabs(smart_eta_stage_progress(&st) - 1.0) < 1e-9, "stage all done");
+
+    printf("  [PASS] c99_multifactor_and_stage_lifecycle\n");
     g_passed++;
 }
 
@@ -259,6 +589,9 @@ static void test_perf(void) {
 int main(void) {
     setlocale(LC_ALL, "C");
     test_parity_spec_vectors();
+    test_multifactor_spec_vectors();
+    test_stage_spec_vectors();
+    test_multifactor_and_stage_lifecycle();
     test_validation_and_atomic_reset();
     /* Force comma decimal locale if available to verify locale-independent formatting. */
     setlocale(LC_ALL, "pl_PL.UTF-8");

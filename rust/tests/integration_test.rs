@@ -1,6 +1,9 @@
 //! Self-contained unit & edge-case tests for crates.io packaging.
 
-use smart_eta::{format_eta, format_speed, EtaSnapshot, SmartEta, SmartEtaError, SmartEtaOptions};
+use smart_eta::{
+    format_eta, format_speed, EtaSnapshot, MultiFactorEta, MultiFactorEtaOptions, SmartEta,
+    SmartEtaError, SmartEtaOptions, StageEta, StageEtaOptions,
+};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -10,6 +13,10 @@ fn types_are_send_and_sync() {
     assert_send_sync::<SmartEtaOptions>();
     assert_send_sync::<EtaSnapshot>();
     assert_send_sync::<SmartEtaError>();
+    assert_send_sync::<MultiFactorEta>();
+    assert_send_sync::<MultiFactorEtaOptions>();
+    assert_send_sync::<StageEta>();
+    assert_send_sync::<StageEtaOptions>();
 }
 
 #[test]
@@ -191,4 +198,142 @@ fn perf_sanity_nanoseconds_per_update() {
     let ns_per_op = t0.elapsed().as_nanos() as f64 / n as f64;
     println!("Rust SmartEta: {ns_per_op:.1} ns/update");
     assert!(ns_per_op < 50_000.0);
+}
+
+#[test]
+fn multifactor_lifecycle_validation_pause_and_totals() {
+    // Validation errors
+    assert_eq!(
+        MultiFactorEta::new(&[]).unwrap_err(),
+        SmartEtaError::EmptyDimensions
+    );
+    assert_eq!(
+        MultiFactorEta::new(&[100.0, 0.0]).unwrap_err(),
+        SmartEtaError::InvalidTotal
+    );
+    assert_eq!(
+        MultiFactorEta::try_new(&[100.0], MultiFactorEtaOptions::new().with_smoothness(1.5))
+            .unwrap_err(),
+        SmartEtaError::InvalidSmoothness
+    );
+    assert_eq!(
+        MultiFactorEta::try_new(
+            &[100.0, 200.0],
+            MultiFactorEtaOptions::new().with_initial([10.0])
+        )
+        .unwrap_err(),
+        SmartEtaError::DimensionMismatch
+    );
+
+    let mut mf = MultiFactorEta::try_new(
+        &[1000.0, 500.0],
+        MultiFactorEtaOptions::new().with_start_time(0.0),
+    )
+    .unwrap();
+    assert_eq!(mf.dimensions(), 2);
+    assert!(!mf.is_done());
+    assert!(!mf.is_paused());
+    assert!(!mf.is_stalled());
+    assert_eq!(mf.eta_seconds(), None);
+    assert_eq!(mf.predict_at(1.0), None);
+    assert_eq!(mf.format_eta(), "--:--");
+
+    // Advance and pause/resume
+    let e1 = mf.advance_at(&[100.0, 50.0], 2.0).unwrap().unwrap();
+    assert!(e1 > 0.0);
+    assert_eq!(mf.weights().len(), 2);
+    assert!((mf.progress() - 0.1).abs() < 1e-9);
+
+    let p1 = mf.predict_at(3.0).unwrap();
+    assert!((p1 - (e1 - 1.0)).abs() < 1e-9);
+
+    mf.pause_at(3.0).unwrap();
+    assert!(mf.is_paused());
+    assert_eq!(mf.predict_at(10.0), Some(p1));
+    mf.resume_at(13.0).unwrap();
+    assert!(!mf.is_paused());
+
+    // After 10s pause, timestamp 15.0 corresponds to effective time 5.0 (dt = 3.0 from t=2.0)
+    let e2 = mf.update_at(&[200.0, 100.0], 15.0).unwrap().unwrap();
+    assert!(e2.is_finite() && e2 > 0.0);
+
+    // Dynamic set_totals and stall detection
+    mf.set_totals(&[2000.0, 1000.0]).unwrap();
+    assert_eq!(mf.totals(), &[2000.0, 1000.0]);
+    let _ = mf.update_at(&[200.0, 100.0], 18.0).unwrap();
+    assert!(mf.is_stalled());
+
+    // Reset atomicity
+    assert_eq!(
+        mf.reset(Some(&[100.0]), Some(&[1.0, 2.0]), Some(0.0)).unwrap_err(),
+        SmartEtaError::DimensionMismatch
+    );
+    assert_eq!(mf.dimensions(), 2);
+
+    // Finish
+    let done = mf.update_at(&[2000.0, 1000.0], 20.0).unwrap();
+    assert_eq!(done, Some(0.0));
+    assert!(mf.is_done());
+    assert_eq!(mf.predict_at(25.0), Some(0.0));
+    assert!(mf.to_string().contains("MultiFactorEta("));
+}
+
+#[test]
+fn stage_eta_lifecycle_validation_pause_and_dynamic_total() {
+    assert_eq!(StageEta::new(&[]).unwrap_err(), SmartEtaError::EmptyDimensions);
+    assert_eq!(
+        StageEta::new(&[10.0, -5.0]).unwrap_err(),
+        SmartEtaError::InvalidPrior
+    );
+    assert_eq!(
+        StageEta::try_new(&[10.0], StageEtaOptions::new().with_smoothness(-0.1)).unwrap_err(),
+        SmartEtaError::InvalidSmoothness
+    );
+
+    let mut st = StageEta::try_new(
+        &[10.0, 20.0],
+        StageEtaOptions::new().with_priors_are_seconds(true),
+    )
+    .unwrap();
+    assert_eq!(st.stage_count(), 2);
+    assert_eq!(st.stage_index(), None);
+    assert!(!st.is_done());
+    assert_eq!(st.update_at(10.0, 1.0).unwrap_err(), SmartEtaError::NoActiveStage);
+    assert_eq!(
+        st.start_stage_at(2, 100.0, 0.0).unwrap_err(),
+        SmartEtaError::InvalidStageIndex
+    );
+
+    st.start_stage_at(0, 100.0, 0.0).unwrap();
+    assert_eq!(st.stage_index(), Some(0));
+    let e1 = st.update_at(50.0, 5.0).unwrap().unwrap();
+    assert!(e1 > 0.0);
+    assert!(st.stage_eta_seconds().unwrap() > 0.0);
+    assert!(st.predict_at(6.0).unwrap() < e1);
+
+    // Pause / resume should not inflate stage duration
+    st.pause_at(5.0).unwrap();
+    assert!(st.is_paused());
+    st.resume_at(15.0).unwrap();
+    assert!(!st.is_paused());
+
+    // Advance and dynamically resize stage total
+    let _ = st.advance_at(25.0, 17.5).unwrap();
+    st.set_stage_total(150.0).unwrap();
+    let _ = st.update_at(150.0, 20.0).unwrap();
+
+    // Starting stage 1 auto-finishes stage 0 with effective duration 10.0 (20.0 - 10.0 paused)
+    st.start_stage_at(1, 100.0, 20.0).unwrap();
+    assert_eq!(st.stage_index(), Some(1));
+    assert!((st.stage_durations()[0].unwrap() - 10.0).abs() < 1e-9);
+    assert_eq!(st.stage_durations()[1], None);
+
+    let _ = st.update_at(100.0, 40.0).unwrap();
+    st.finish_stage_at(40.0).unwrap();
+    assert!(st.is_done());
+    assert_eq!(st.eta_seconds(), Some(0.0));
+    assert_eq!(st.predict_at(45.0), Some(0.0));
+    assert_eq!(st.progress(), 1.0);
+    assert!((st.stage_durations()[1].unwrap() - 20.0).abs() < 1e-9);
+    assert!(st.to_string().contains("StageEta("));
 }

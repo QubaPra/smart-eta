@@ -257,3 +257,99 @@ def test_v11_false_stall_unstick_usb_cache() -> None:
     # After >= 5s of steady positive flow, must NOT remain stuck in is_stalled=True!
     assert not eta.is_stalled
 
+
+def test_v12_multifactor_vectors_and_lifecycle() -> None:
+    from smart_eta import MultiFactorETA
+
+    vectors = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
+    assert len(vectors["multifactor_cases"]) == 3
+    for case in vectors["multifactor_cases"]:
+        eta = MultiFactorETA(
+            case["totals"],
+            smoothness=case["smoothness"],
+            start_time=case["start_time"],
+        )
+        for step in case["steps"]:
+            out = eta.update(step["completed"], timestamp=step["timestamp"])
+            exp = step["expected_eta"]
+            if exp is None:
+                assert out is None
+            else:
+                assert out is not None
+                assert out == pytest.approx(exp, rel=1e-6, abs=1e-6)
+            assert eta.format_eta() == step["expected_formatted"]
+
+    # Lifecycle: initial, advance, pause/resume, predict, set_totals, reset
+    mf = MultiFactorETA([1000.0, 500.0], initial=[200.0, 100.0], start_time=0.0)
+    assert mf.progress == pytest.approx(0.2)
+    e1 = mf.advance([100.0, 50.0], timestamp=5.0)
+    assert e1 is not None and e1 > 0.0
+    assert mf.predict(timestamp=7.0) == pytest.approx(max(e1 - 2.0, 0.0))
+
+    mf.pause(timestamp=5.0)
+    assert mf.is_paused
+    mf.resume(timestamp=105.0)
+    assert not mf.is_paused
+    e2 = mf.advance([100.0, 50.0], timestamp=110.0)
+    assert e2 is not None and mf.elapsed == pytest.approx(10.0)
+
+    mf.set_totals([2000.0, 1000.0])
+    assert mf.progress == pytest.approx(0.2)
+    assert len(mf.weights) == 2
+
+    mf.reset(start_time=0.0)
+    assert mf.eta_seconds is None and mf.progress == 0.0
+
+    with pytest.raises(ValueError):
+        MultiFactorETA([])
+    with pytest.raises(ValueError):
+        MultiFactorETA([100.0, -1.0])
+
+
+def test_v12_stage_vectors_and_lifecycle() -> None:
+    from smart_eta import StageETA
+
+    vectors = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
+    assert len(vectors["stage_cases"]) == 3
+    for case in vectors["stage_cases"]:
+        eta = StageETA(
+            case["priors"],
+            priors_are_seconds=case["priors_are_seconds"],
+            smoothness=case["smoothness"],
+        )
+        for step in case["steps"]:
+            act = step["action"]
+            if act == "start":
+                eta.start_stage(step["index"], step["total"], timestamp=step["timestamp"])
+            elif act == "update":
+                out = eta.update(step["completed"], timestamp=step["timestamp"])
+                exp = step["expected_eta"]
+                if exp is None:
+                    assert out is None
+                else:
+                    assert out is not None
+                    assert out == pytest.approx(exp, rel=1e-6, abs=1e-6)
+                assert eta.format_eta() == step["expected_formatted"]
+            elif act == "finish":
+                eta.finish_stage(timestamp=step["timestamp"])
+                assert eta.eta_seconds == pytest.approx(step["expected_eta"], rel=1e-6, abs=1e-6)
+                assert eta.format_eta() == step["expected_formatted"]
+        assert eta.is_done
+        assert all(d is not None and d > 0.0 for d in eta.stage_durations)
+
+    # Lifecycle: advance, predict, pause/resume, set_stage_total
+    st = StageETA([10.0, 20.0], priors_are_seconds=True)
+    st.start_stage(0, 100.0, timestamp=0.0)
+    e1 = st.advance(50.0, timestamp=5.0)
+    assert e1 is not None and e1 > 0.0
+    p1 = st.predict(timestamp=6.0)
+    assert p1 is not None and p1 < e1
+    st.pause(timestamp=5.0)
+    assert st.is_paused
+    st.resume(timestamp=55.0)
+    assert not st.is_paused
+    st.set_stage_total(200.0)
+    assert st.stage_count == 2 and st.stage_index == 0
+    assert 0.0 < st.progress < 1.0
+
+

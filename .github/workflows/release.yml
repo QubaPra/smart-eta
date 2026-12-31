@@ -24,6 +24,8 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             c/smart_eta.h \
             java/src/main/java/io/smarteta/SmartEta.java \
+            java/src/main/java/io/smarteta/MultiFactorEta.java \
+            java/src/main/java/io/smarteta/StageEta.java \
             kotlin/SmartEta.kt \
             --title "smart-eta ${GITHUB_REF_NAME}" \
             --generate-notes

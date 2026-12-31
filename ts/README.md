@@ -17,13 +17,20 @@ npm install @qubapra/smart-eta
 ## Quick start
 
 ```ts
-import { SmartETA } from "@qubapra/smart-eta";
+import { SmartETA, MultiFactorETA, StageETA } from "@qubapra/smart-eta";
 
 const eta = new SmartETA(5_000_000_000, { smoothness: 0.0 });
-
-// On each download progress chunk:
 eta.advance(chunk.byteLength);
 console.log(`${(eta.progress * 100).toFixed(1)}% | ETA: ${eta.formatEta()} | ${eta.formatSpeed()}`);
+
+// Multi-factor (e.g. [bytes, files]) in O(K) time
+const mf = new MultiFactorETA([totalBytes, totalFiles]);
+mf.advance([chunkBytes, filesDone]);
+
+// Multi-stage pipeline or ML epochs
+const st = new StageETA([20, 35, 15], { priorsAreSeconds: true });
+st.startStage(0, downloadBytes);
+st.update(bytesDone);
 ```
 
 ## Benchmark results

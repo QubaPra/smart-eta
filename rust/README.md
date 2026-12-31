@@ -18,18 +18,21 @@ cargo add smart-eta
 ## Quick start
 
 ```rust
-use smart_eta::{SmartEta, SmartEtaOptions};
+use smart_eta::{SmartEta, SmartEtaOptions, MultiFactorEta, StageEta, StageEtaOptions};
 
 let opts = SmartEtaOptions::new().with_smoothness(0.35);
 let mut eta = SmartEta::with_options(5_000_000_000.0, opts);
-
 eta.advance(50_000_000.0);
-println!(
-    "{:.1}% | ETA: {} | {}",
-    eta.progress() * 100.0,
-    eta.format_eta(),
-    eta.format_speed("B"),
-);
+println!("{:.1}% | ETA: {} | {}", eta.progress() * 100.0, eta.format_eta(), eta.format_speed("B"));
+
+// Multi-factor (e.g. [bytes, files]) in O(K) time
+let mut mf = MultiFactorEta::new(&[total_bytes, total_files]).unwrap();
+mf.advance(&[chunk_bytes, files_done]).unwrap();
+
+// Multi-stage pipeline or ML epochs
+let mut st = StageEta::new(&[20.0, 35.0, 15.0], StageEtaOptions::new().with_priors_are_seconds(true)).unwrap();
+st.start_stage(0, download_bytes).unwrap();
+st.update(bytes_done).unwrap();
 ```
 
 ## Benchmark results

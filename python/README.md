@@ -24,6 +24,40 @@ eta.update(50_000_000)
 print(f"{eta.progress * 100:.1f}% | ETA: {eta.format_eta()} | {eta.format_speed()}")
 ```
 
+## Multi-factor & multi-stage estimators (v1.2+)
+
+### `MultiFactorETA` (file copies, backups, compression)
+
+When transfer speed depends on multiple dimensions (e.g., `[bytes, files]` or `[text_bytes, binary_bytes, media_bytes]`), `MultiFactorETA` learns per-dimension costs online in `O(K)` time with zero matrices (15.4% MdAPE vs 64.4% for 1D):
+
+```python
+from smart_eta import MultiFactorETA
+
+eta = MultiFactorETA(totals=[total_bytes, total_files])
+eta.advance([chunk_bytes, files_copied])
+print(f"{eta.progress * 100:.1f}% | ETA: {eta.format_eta()}")
+```
+
+### `StageETA` (pipelines, installers, ML epochs)
+
+Runs `SmartETA` inside the active stage and Consistency-Gated Empirical Bayes + JIT-warmup detection for future stages:
+
+```python
+from smart_eta import StageETA
+
+# Pipeline with approximate stage seconds (adapts to machine speed)
+eta = StageETA([20.0, 35.0, 15.0], priors_are_seconds=True)
+eta.start_stage(0, total=download_bytes)
+eta.update(bytes_done)
+
+# Or ML training epochs (auto-handles slow epoch-0 JIT/cache warmup)
+epochs = StageETA([1.0] * 10)
+for e in range(10):
+    epochs.start_stage(e, total=num_batches)
+    for step in range(num_batches):
+        epochs.update(step + 1)
+```
+
 ## Drop-in with `tqdm` and `rich`
 
 ### 1-line `tqdm` adapter

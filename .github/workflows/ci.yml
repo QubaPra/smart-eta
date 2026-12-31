@@ -35,7 +35,7 @@ jobs:
         run: |
           npm install
           npm run build
-          node --experimental-strip-types --test tests/smart_eta.test.ts
+          npm test
 
   rust:
     runs-on: ubuntu-latest
@@ -94,7 +94,7 @@ jobs:
       - working-directory: java
         run: |
           mkdir -p build_test
-          javac --release 8 -Xlint:all -Werror -d build_test src/main/java/io/smarteta/SmartEta.java src/test/java/io/smarteta/SmartEtaTest.java
+          javac --release 8 -Xlint:all -Werror -d build_test src/main/java/io/smarteta/*.java src/test/java/io/smarteta/SmartEtaTest.java
           java -cp build_test io.smarteta.SmartEtaTest
 
   kotlin:

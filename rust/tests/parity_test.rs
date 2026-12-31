@@ -1,12 +1,15 @@
 //! Cross-language 1:1 parity test against `../spec/test_vectors.json` (excluded from crates.io tarball).
 
-use smart_eta::{SmartEta, SmartEtaOptions};
+use smart_eta::{
+    MultiFactorEta, MultiFactorEtaOptions, SmartEta, SmartEtaOptions, StageEta, StageEtaOptions,
+};
 use std::fs;
 use std::path::PathBuf;
 
 #[derive(Debug)]
 enum JsonVal {
     Null,
+    Bool(bool),
     Num(f64),
     Str(String),
     Arr(Vec<JsonVal>),
@@ -17,6 +20,12 @@ impl JsonVal {
     fn get(&self, key: &str) -> Option<&JsonVal> {
         match self {
             JsonVal::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonVal::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -69,6 +78,14 @@ impl<'a> Parser<'a> {
             b'n' => {
                 self.i += 4;
                 JsonVal::Null
+            }
+            b't' => {
+                self.i += 4;
+                JsonVal::Bool(true)
+            }
+            b'f' => {
+                self.i += 5;
+                JsonVal::Bool(false)
             }
             b'[' => {
                 self.i += 1;
@@ -175,6 +192,166 @@ fn exact_1_to_1_parity_with_python_and_ts_vectors() {
                 _ => panic!("unexpected expected_eta type"),
             }
             assert_eq!(eta.format_eta(), expected_fmt, "{name} format @ t={ts}");
+        }
+    }
+}
+
+fn load_vectors() -> JsonVal {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("..");
+    path.push("spec");
+    path.push("test_vectors.json");
+    let raw = fs::read_to_string(&path).expect("spec/test_vectors.json must exist");
+    let mut p = Parser {
+        b: raw.as_bytes(),
+        i: 0,
+    };
+    p.parse_val()
+}
+
+#[test]
+fn exact_1_to_1_parity_multifactor_vectors() {
+    let root = load_vectors();
+    let cases = root.get("multifactor_cases").unwrap().as_arr().unwrap();
+    assert!(cases.len() >= 3);
+
+    for c in cases {
+        let name = c.get("name").unwrap().as_str().unwrap();
+        let totals: Vec<f64> = c
+            .get("totals")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        let smoothness = c.get("smoothness").and_then(JsonVal::as_f64).unwrap_or(0.0);
+        let start_time = c.get("start_time").and_then(JsonVal::as_f64).unwrap_or(0.0);
+
+        let mut eta = MultiFactorEta::try_new(
+            &totals,
+            MultiFactorEtaOptions::new()
+                .with_smoothness(smoothness)
+                .with_start_time(start_time),
+        )
+        .unwrap();
+
+        for step in c.get("steps").unwrap().as_arr().unwrap() {
+            let completed: Vec<f64> = step
+                .get("completed")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect();
+            let ts = step.get("timestamp").unwrap().as_f64().unwrap();
+            let expected_fmt = step.get("expected_formatted").unwrap().as_str().unwrap();
+            let out = eta.update_at(&completed, ts).unwrap();
+
+            match step.get("expected_eta").unwrap() {
+                JsonVal::Null => assert!(out.is_none(), "{name} @ t={ts}"),
+                JsonVal::Num(exp) => {
+                    let got = out.unwrap_or_else(|| panic!("{name} @ t={ts} returned None"));
+                    let diff = (got - exp).abs();
+                    let tol = (exp.abs() * 1e-6).max(1e-6);
+                    assert!(diff <= tol, "{name} @ t={ts}: got {got}, expected {exp}");
+                }
+                _ => panic!("unexpected expected_eta type"),
+            }
+            assert_eq!(eta.format_eta(), expected_fmt, "{name} format @ t={ts}");
+        }
+    }
+}
+
+#[test]
+fn exact_1_to_1_parity_stage_vectors() {
+    let root = load_vectors();
+    let cases = root.get("stage_cases").unwrap().as_arr().unwrap();
+    assert!(cases.len() >= 3);
+
+    for c in cases {
+        let name = c.get("name").unwrap().as_str().unwrap();
+        let priors: Vec<f64> = c
+            .get("priors")
+            .unwrap()
+            .as_arr()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        let priors_are_seconds = c
+            .get("priors_are_seconds")
+            .and_then(JsonVal::as_bool)
+            .unwrap_or(false);
+        let smoothness = c.get("smoothness").and_then(JsonVal::as_f64).unwrap_or(0.0);
+
+        let mut eta = StageEta::try_new(
+            &priors,
+            StageEtaOptions::new()
+                .with_priors_are_seconds(priors_are_seconds)
+                .with_smoothness(smoothness),
+        )
+        .unwrap();
+
+        for step in c.get("steps").unwrap().as_arr().unwrap() {
+            let action = step.get("action").unwrap().as_str().unwrap();
+            let ts = step.get("timestamp").unwrap().as_f64().unwrap();
+            match action {
+                "start" => {
+                    let idx = step.get("index").unwrap().as_f64().unwrap() as usize;
+                    let total = step.get("total").unwrap().as_f64().unwrap();
+                    eta.start_stage_at(idx, total, ts).unwrap();
+                }
+                "update" => {
+                    let completed = step.get("completed").unwrap().as_f64().unwrap();
+                    let out = eta.update_at(completed, ts).unwrap();
+                    let expected_fmt = step.get("expected_formatted").unwrap().as_str().unwrap();
+                    match step.get("expected_eta").unwrap() {
+                        JsonVal::Null => assert!(out.is_none(), "{name} @ t={ts}"),
+                        JsonVal::Num(exp) => {
+                            let got =
+                                out.unwrap_or_else(|| panic!("{name} @ t={ts} returned None"));
+                            let diff = (got - exp).abs();
+                            let tol = (exp.abs() * 1e-6).max(1e-6);
+                            assert!(diff <= tol, "{name} @ t={ts}: got {got}, expected {exp}");
+                        }
+                        _ => panic!("unexpected expected_eta type"),
+                    }
+                    assert_eq!(eta.format_eta(), expected_fmt, "{name} format @ t={ts}");
+                }
+                "finish" => {
+                    eta.finish_stage_at(ts).unwrap();
+                    if let Some(exp_val) = step.get("expected_eta") {
+                        let out = eta.eta_seconds();
+                        match exp_val {
+                            JsonVal::Null => assert!(out.is_none(), "{name} finish @ t={ts}"),
+                            JsonVal::Num(exp) => {
+                                let got = out.unwrap_or_else(|| {
+                                    panic!("{name} finish @ t={ts} returned None")
+                                });
+                                let diff = (got - exp).abs();
+                                let tol = (exp.abs() * 1e-6).max(1e-6);
+                                assert!(
+                                    diff <= tol,
+                                    "{name} finish @ t={ts}: got {got}, expected {exp}"
+                                );
+                            }
+                            _ => panic!("unexpected expected_eta type"),
+                        }
+                    }
+                    if let Some(expected_fmt) =
+                        step.get("expected_formatted").and_then(JsonVal::as_str)
+                    {
+                        assert_eq!(
+                            eta.format_eta(),
+                            expected_fmt,
+                            "{name} finish format @ t={ts}"
+                        );
+                    }
+                }
+                other => panic!("unexpected stage action: {other}"),
+            }
         }
     }
 }

@@ -6,7 +6,7 @@
 [![npm](https://img.shields.io/npm/v/@qubapra/smart-eta?logo=npm&logoColor=white&color=CB3837)](https://www.npmjs.com/package/@qubapra/smart-eta)
 [![crates.io](https://img.shields.io/crates/v/smart-eta?logo=rust&logoColor=white&color=DEA584)](https://crates.io/crates/smart-eta)
 [![NuGet](https://img.shields.io/nuget/v/SmartEta?logo=nuget&logoColor=white&color=004880)](https://www.nuget.org/packages/SmartEta)
-[![Go](https://img.shields.io/badge/go-v1.1.0-00ADD8?logo=go&logoColor=white)](https://pkg.go.dev/github.com/QubaPra/smart-eta/go)
+[![Go](https://img.shields.io/badge/go-v1.2.0-00ADD8?logo=go&logoColor=white)](https://pkg.go.dev/github.com/QubaPra/smart-eta/go)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?logo=opensourceinitiative&logoColor=white)](https://github.com/QubaPra/smart-eta/blob/main/LICENSE)
 
 Zero-dependency, empirically tuned ETA estimator for downloads, file transfers, builds, and progress bars.
@@ -29,6 +29,12 @@ Blind evaluation on 1,333 held-out real-world network traces across 8 global dat
 | Instantaneous (`rem / v_inst`) | 51.0% | 0.661 | 0.491 | 52.7% |
 
 *Lower is better. MdAPE = Median Absolute Percentage Error; MALE = Mean Absolute Log Error (`|log((eta+1)/(true+1))|`).*
+
+## Three estimators in one tiny package (v1.2+)
+
+1. **`SmartETA` (1D transfers & progress bars)**: Constant-memory `O(1)` estimator for downloads, chunked uploads, streaming, and builds. Supports `initial`, `pause()`/`resume()`, `set_total()`, `predict()`, and `from smart_eta.tqdm import smart_tqdm`.
+2. **`MultiFactorETA` (N-dimensional transfers)**: `O(K)` matrix-free Streak-CUSUM Exponentiated Gradient for file copies (`[bytes, files]`), multi-class compression (`[text, binary, media]`), or DB migrations (`[rows, blobs]`). Cuts error **4.2x** vs 1D `SmartETA` (15.4% vs 64.4% MdAPE across 10 multi-factor scenarios / 250 traces).
+3. **`StageETA` (multi-stage pipelines & ML epochs)**: Runs `SmartETA` inside the active stage and Consistency-Gated Empirical Bayes + JIT-warmup detection for future stages. Achieves **10.2% MdAPE** vs 14.7% for flat 1D and 20.9% for uncalibrated sums across 7 pipeline/ML-epoch scenarios (175 traces).
 
 ## Install
 

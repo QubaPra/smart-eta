@@ -680,3 +680,777 @@ class SmartEta(
         private fun normalizeZero(x: Double): Double = if (x == 0.0) 0.0 else x
     }
 }
+
+private fun formatPctOneDecimal(fraction: Double): String {
+    val pct = fraction * 100.0
+    val clamped = if (pct <= 0.0) 0.0 else pct
+    if (clamped < 1e17) {
+        val tenths = floor(clamped * 10.0 + 0.5).toLong()
+        return "${tenths / 10L}.${tenths % 10L}"
+    }
+    return clamped.toString()
+}
+
+/**
+ * Zero-dependency O(K) online ETA estimator for K simultaneous cost factors.
+ *
+ * Designed for transfers and workloads driven by K simultaneous cost factors,
+ * such as `[bytes, files]` or `[textBytes, binaryBytes, mediaBytes]`, where 1D
+ * estimators fail when the workload mix changes mid-flight.
+ *
+ * Algorithm: Streak-CUSUM Adaptive Exponentiated Gradient in O(K) time and memory
+ * with zero matrices, zero linear solvers, and built-in stall/regime-shift handling.
+ * Pure Kotlin Multiplatform (uses only `kotlin.math` and `kotlin.time`).
+ *
+ * **Thread safety:** A single [MultiFactorEta] instance is not thread-safe. Synchronize
+ * concurrent access externally if shared across threads.
+ */
+class MultiFactorEta(
+    totals: DoubleArray,
+    val smoothness: Double = 0.0,
+    initial: DoubleArray? = null,
+    startTime: Double? = null
+) {
+    private var _totals: DoubleArray = DoubleArray(0)
+    private var k: Int = 0
+    private var originMark = TimeSource.Monotonic.markNow()
+    private var startTimeSec: Double = 0.0
+    private var lastT: Double = 0.0
+    private var _completed: DoubleArray = DoubleArray(0)
+    private var prevU: DoubleArray = DoubleArray(0)
+    private var alpha: DoubleArray = DoubleArray(0)
+    private var dimObs: DoubleArray = DoubleArray(0)
+    private var initialized: Boolean = false
+    private var activeTime: Double = 0.0
+    private var stallTime: Double = 0.0
+    private var cusumPos: Double = 0.0
+    private var cusumNeg: Double = 0.0
+    private var dispEta: Double = Double.NaN
+    private var rawEta: Double = Double.NaN
+    private var _isDone: Boolean = false
+    private var _isStalled: Boolean = false
+    private var pausedAt: Double = Double.NaN
+    private var pausedTotal: Double = 0.0
+
+    /** Estimated remaining seconds, or `null` if not yet available. */
+    val etaSeconds: Double?
+        get() = if (dispEta.isNaN()) null else dispEta
+
+    /** Mean completion fraction across all dimensions in `[0.0, 1.0]`. */
+    val progress: Double
+        get() {
+            var sum = 0.0
+            for (j in 0 until k) {
+                sum += _completed[j] / _totals[j]
+            }
+            return sum / k
+        }
+
+    /** Whether all dimensions have reached their totals. */
+    val isDone: Boolean
+        get() = _isDone
+
+    /** Whether the estimator clock is currently paused. */
+    val isPaused: Boolean
+        get() = !pausedAt.isNaN()
+
+    /** Whether throughput has been near-zero past the stall threshold. */
+    val isStalled: Boolean
+        get() = _isStalled
+
+    /** Active elapsed seconds since start. */
+    val elapsed: Double
+        get() = max(lastT - startTimeSec, 0.0)
+
+    /** Number of tracked cost dimensions K. */
+    val dimensionCount: Int
+        get() = k
+
+    /** Current estimated total seconds per full dimension (alpha vector). */
+    val weights: DoubleArray
+        get() = alpha.copyOf()
+
+    /** Current completed values per dimension. */
+    val completed: DoubleArray
+        get() = _completed.copyOf()
+
+    /** Current total values per dimension. */
+    val totals: DoubleArray
+        get() = _totals.copyOf()
+
+    init {
+        val parsedTotals = validateTotals(totals)
+        require(smoothness.isFinite() && smoothness in 0.0..1.0) {
+            "smoothness must be in [0.0, 1.0], got $smoothness"
+        }
+        val initVals = validateInitial(initial, parsedTotals.size)
+        require(startTime == null || startTime.isFinite()) {
+            "startTime must be finite, got $startTime"
+        }
+        _totals = parsedTotals
+        k = parsedTotals.size
+        initState(initVals, startTime ?: 0.0)
+    }
+
+    private fun initState(initVals: DoubleArray, now: Double) {
+        originMark = TimeSource.Monotonic.markNow()
+        startTimeSec = now
+        lastT = now
+        _completed = DoubleArray(k)
+        prevU = DoubleArray(k)
+        alpha = DoubleArray(k)
+        dimObs = DoubleArray(k)
+        var allDone = true
+        for (j in 0 until k) {
+            _completed[j] = min(initVals[j], _totals[j])
+            prevU[j] = _completed[j] / _totals[j]
+            alpha[j] = 10.0
+            dimObs[j] = 0.0
+            if (_completed[j] < _totals[j]) {
+                allDone = false
+            }
+        }
+        initialized = false
+        activeTime = 0.0
+        stallTime = 0.0
+        cusumPos = 0.0
+        cusumNeg = 0.0
+        _isDone = allDone
+        dispEta = if (allDone) 0.0 else Double.NaN
+        rawEta = if (allDone) 0.0 else Double.NaN
+        _isStalled = false
+        pausedAt = Double.NaN
+        pausedTotal = 0.0
+    }
+
+    private fun nowSeconds(): Double =
+        startTimeSec + originMark.elapsedNow().toDouble(DurationUnit.SECONDS)
+
+    private fun effectiveTime(timestamp: Double?): Double {
+        val rawT = timestamp ?: nowSeconds()
+        require(rawT.isFinite()) { "timestamp must be finite, got $timestamp" }
+        return if (!pausedAt.isNaN()) pausedAt - pausedTotal else rawT - pausedTotal
+    }
+
+    /** Pause the estimator clock without inflating ETA. */
+    fun pause(timestamp: Double? = null) {
+        if (!pausedAt.isNaN()) return
+        val rawT = timestamp ?: nowSeconds()
+        require(rawT.isFinite()) { "timestamp must be finite, got $timestamp" }
+        pausedAt = rawT
+    }
+
+    /** Resume the estimator clock after [pause]. */
+    fun resume(timestamp: Double? = null) {
+        if (pausedAt.isNaN()) return
+        val rawT = timestamp ?: nowSeconds()
+        require(rawT.isFinite()) { "timestamp must be finite, got $timestamp" }
+        if (rawT > pausedAt) {
+            pausedTotal += rawT - pausedAt
+        }
+        pausedAt = Double.NaN
+    }
+
+    /** Update per-dimension totals dynamically mid-flight. */
+    fun setTotals(totals: DoubleArray) {
+        require(totals.size == k) {
+            "totals length (${totals.size}) must match dimension count ($k)"
+        }
+        val parsed = DoubleArray(k)
+        for (j in 0 until k) {
+            parsed[j] = validateFinitePos(totals[j], "total")
+        }
+        var allDone = true
+        for (j in 0 until k) {
+            val scaleRatio = parsed[j] / _totals[j]
+            alpha[j] = min(max(alpha[j] * scaleRatio, MIN_ALPHA), MAX_ALPHA)
+            _totals[j] = parsed[j]
+            prevU[j] = min(_completed[j] / _totals[j], 1.0)
+            if (_completed[j] < _totals[j]) {
+                allDone = false
+            }
+        }
+        _isDone = allDone
+        if (_isDone) {
+            rawEta = 0.0
+            dispEta = 0.0
+        }
+    }
+
+    /** Reset estimator state for a fresh run. */
+    fun reset(
+        totals: DoubleArray? = null,
+        initial: DoubleArray? = null,
+        startTime: Double? = null
+    ) {
+        val nextTotals = if (totals != null) validateTotals(totals) else _totals
+        val initVals = validateInitial(initial, nextTotals.size)
+        require(startTime == null || startTime.isFinite()) {
+            "startTime must be finite, got $startTime"
+        }
+        _totals = nextTotals
+        k = nextTotals.size
+        initState(initVals, startTime ?: 0.0)
+    }
+
+    /** Update with cumulative completed amounts for each dimension and return ETA in seconds. */
+    fun update(completed: DoubleArray, timestamp: Double? = null): Double? {
+        require(completed.size == k) {
+            "completed length (${completed.size}) must match dimension count ($k)"
+        }
+        val vals = DoubleArray(k)
+        for (j in 0 until k) {
+            vals[j] = validateFiniteNonNeg(completed[j], "completed")
+        }
+        val t = effectiveTime(timestamp)
+
+        var allDone = true
+        val u = DoubleArray(k)
+        for (j in 0 until k) {
+            if (vals[j] > _completed[j]) {
+                _completed[j] = min(vals[j], _totals[j])
+            }
+            u[j] = min(_completed[j] / _totals[j], 1.0)
+            if (_completed[j] < _totals[j]) {
+                allDone = false
+            }
+        }
+
+        if (allDone) {
+            prevU = u
+            lastT = max(lastT, t)
+            _isDone = true
+            _isStalled = false
+            rawEta = 0.0
+            dispEta = 0.0
+            return 0.0
+        }
+
+        val dt = t - lastT
+        if (dt <= 0.0) {
+            prevU = u
+            return etaSeconds
+        }
+
+        val du = DoubleArray(k)
+        var duSum = 0.0
+        for (j in 0 until k) {
+            du[j] = max(u[j] - prevU[j], 0.0)
+            duSum += du[j]
+        }
+        lastT = t
+        prevU = u
+
+        if (duSum <= 1e-12) {
+            stallTime += dt
+            _isStalled = stallTime >= STALL_THRESHOLD
+        } else {
+            activeTime += dt
+            stallTime = 0.0
+            _isStalled = false
+            if (!initialized) {
+                val initA = min(max(dt / duSum, MIN_ALPHA), MAX_ALPHA)
+                for (j in 0 until k) {
+                    alpha[j] = initA
+                }
+                initialized = true
+            }
+
+            var predSum = 0.0
+            for (j in 0 until k) {
+                predSum += alpha[j] * du[j]
+            }
+            val predDt = max(predSum, 1e-9)
+            val rawLogErr = ln(dt / predDt)
+
+            val clippedLr = max(-RAW_LR_CLIP, min(RAW_LR_CLIP, rawLogErr))
+            if (clippedLr > CUSUM_THRESH) {
+                cusumPos = min(CUSUM_CAP, cusumPos + clippedLr - CUSUM_DRIFT)
+                cusumNeg *= STREAK_DECAY
+            } else if (clippedLr < -CUSUM_THRESH) {
+                cusumNeg = min(CUSUM_CAP, cusumNeg - clippedLr - CUSUM_DRIFT)
+                cusumPos *= STREAK_DECAY
+            } else {
+                cusumPos *= STREAK_DECAY
+                cusumNeg *= STREAK_DECAY
+            }
+
+            val shift = min(1.0, max(cusumPos, cusumNeg) / CUSUM_SCALE)
+            val clipVal = BASE_ERR_CLIP + SHIFT_ERR_CLIP * shift
+            val logErr = max(-clipVal, min(clipVal, rawLogErr))
+            val lr = BASE_LR + (MAX_LR - BASE_LR) * shift
+
+            for (j in 0 until k) {
+                val predShare = (alpha[j] * du[j]) / predDt
+                val duShare = du[j] / duSum
+                val share = PRED_SHARE_W * predShare + DU_SHARE_W * duShare
+                val freshMult = 1.0 + (FRESH_BOOST - 1.0) / (1.0 + dimObs[j] * FRESH_DECAY)
+                val step = max(-STEP_CLIP, min(STEP_CLIP, lr * logErr * share * freshMult))
+                alpha[j] = min(max(alpha[j] * exp(step), MIN_ALPHA), MAX_ALPHA)
+                dimObs[j] += du[j]
+            }
+        }
+
+        if (!initialized) return null
+
+        var raw = 0.0
+        for (j in 0 until k) {
+            raw += alpha[j] * max(1.0 - u[j], 0.0)
+        }
+        val elapsedNow = t - startTimeSec
+        if (stallTime > 0.0 && activeTime > 0.5 && elapsedNow > 0.0) {
+            val duty = max(activeTime / elapsedNow, MIN_DUTY)
+            raw /= duty
+        }
+
+        rawEta = raw
+        if (smoothness > 0.0 && !dispEta.isNaN()) {
+            val expected = max(dispEta - dt, 0.0)
+            val tauDisp = 1.5 + 8.0 * smoothness
+            val aDisp = 1.0 - exp(-dt / tauDisp)
+            dispEta = expected + aDisp * (raw - expected)
+        } else {
+            dispEta = raw
+        }
+
+        return dispEta
+    }
+
+    /** Advance each dimension by delta amounts and return ETA in seconds. */
+    fun advance(deltas: DoubleArray, timestamp: Double? = null): Double? {
+        require(deltas.size == k) {
+            "deltas length (${deltas.size}) must match dimension count ($k)"
+        }
+        val next = DoubleArray(k)
+        for (j in 0 until k) {
+            next[j] = _completed[j] + validateFiniteNonNeg(deltas[j], "delta")
+        }
+        return update(next, timestamp)
+    }
+
+    /** Side-effect-free ETA query for high-frequency UI render loops. */
+    fun predict(timestamp: Double? = null): Double? {
+        if (_isDone) return 0.0
+        if (!initialized || dispEta.isNaN()) return null
+        val t = effectiveTime(timestamp)
+        val dt = max(t - lastT, 0.0)
+        return max(dispEta - dt, 0.0)
+    }
+
+    /** Format current ETA using the standard smart-eta formatter. */
+    fun formatEta(): String = SmartEta.formatEta(etaSeconds)
+
+    override fun toString(): String =
+        "MultiFactorEta(${formatPctOneDecimal(progress)}%, eta=${formatEta()})"
+
+    companion object {
+        // Core tuned constants (exact 1:1 parity across all language ports).
+        private const val BASE_LR = 0.35
+        private const val MAX_LR = 0.85
+        private const val FRESH_BOOST = 2.2
+        private const val FRESH_DECAY = 25.0
+        private const val STREAK_DECAY = 0.45
+        private const val CUSUM_THRESH = 0.20
+        private const val CUSUM_DRIFT = 0.18
+        private const val CUSUM_SCALE = 1.4
+        private const val CUSUM_CAP = 4.0
+        private const val RAW_LR_CLIP = 1.2
+        private const val BASE_ERR_CLIP = 0.45
+        private const val SHIFT_ERR_CLIP = 0.95
+        private const val STEP_CLIP = 1.2
+        private const val PRED_SHARE_W = 0.65
+        private const val DU_SHARE_W = 0.35
+        private const val MIN_ALPHA = 1e-6
+        private const val MAX_ALPHA = 1e8
+        private const val STALL_THRESHOLD = 2.0
+        private const val MIN_DUTY = 0.25
+
+        private fun validateFinitePos(v: Double, name: String): Double {
+            require(v.isFinite() && v > 0.0) { "$name must be finite and > 0, got $v" }
+            return v
+        }
+
+        private fun validateFiniteNonNeg(v: Double, name: String): Double {
+            require(v.isFinite() && v >= 0.0) { "$name must be finite and >= 0, got $v" }
+            return v
+        }
+
+        private fun validateTotals(totals: DoubleArray): DoubleArray {
+            require(totals.isNotEmpty()) { "totals must contain at least one dimension" }
+            val out = DoubleArray(totals.size)
+            for (j in totals.indices) {
+                out[j] = validateFinitePos(totals[j], "total")
+            }
+            return out
+        }
+
+        private fun validateInitial(initial: DoubleArray?, dim: Int): DoubleArray {
+            val out = DoubleArray(dim)
+            if (initial != null) {
+                require(initial.size == dim) {
+                    "initial length (${initial.size}) must match totals length ($dim)"
+                }
+                for (j in 0 until dim) {
+                    out[j] = validateFiniteNonNeg(initial[j], "initial")
+                }
+            }
+            return out
+        }
+    }
+}
+
+/**
+ * Zero-dependency ETA estimator for multi-stage pipelines and ML epochs
+ * (Consistency-Gated Empirical Bayes).
+ *
+ * Combines per-stage [SmartEta] (handling stalls, bursts, and speed drops inside
+ * the active stage) with consistency-gated Empirical Bayes scaling for future stages:
+ * - When priors are estimated seconds (`priorsAreSeconds = true`), scales future
+ *   stages by the observed hardware speed factor when completed stages agree, and
+ *   automatically shrinks back toward stage priors when stages have uncorrelated
+ *   bottlenecks.
+ * - When priors are relative weights (`priorsAreSeconds = false`, e.g. ML epochs),
+ *   detects slow stage-0 JIT/cache warmup (>1.5x slower than stage 1) and adapts
+ *   via recency-weighted EMA.
+ *
+ * Pure Kotlin Multiplatform (uses only `kotlin.math` and `kotlin.time`).
+ *
+ * **Thread safety:** A single [StageEta] instance is not thread-safe. Synchronize
+ * concurrent access externally if shared across threads.
+ */
+class StageEta(
+    priors: DoubleArray,
+    val priorsAreSeconds: Boolean = false,
+    val smoothness: Double = 0.0,
+    startTime: Double? = null
+) {
+    private val _priors: DoubleArray
+    private val m: Int
+    private val originMark = TimeSource.Monotonic.markNow()
+    private val clockBase: Double
+
+    private var activeIdx: Int = -1
+    private var activeEta: SmartEta? = null
+    private var activeStartT: Double = 0.0
+    private val stageCompleted: BooleanArray
+    private val _stageDurations: Array<Double?>
+    private val completedRatios: DoubleArray
+    private var completedRatioCount: Int = 0
+    private var dispEta: Double = Double.NaN
+    private var lastT: Double
+    private var pausedAt: Double = Double.NaN
+    private var pausedTotal: Double = 0.0
+
+    /** Estimated total remaining pipeline seconds, or `null` if not yet available. */
+    val etaSeconds: Double?
+        get() = if (dispEta.isNaN()) null else dispEta
+
+    /** Estimated remaining seconds for the currently active stage, or `null`. */
+    val stageEtaSeconds: Double?
+        get() = activeEta?.etaSeconds
+
+    /** Currently active stage index, or `-1` if none is active. */
+    val stageIndex: Int
+        get() = activeIdx
+
+    /** Total number of stages in this pipeline. */
+    val stageCount: Int
+        get() = m
+
+    /** Prior-weighted pipeline completion fraction in `[0.0, 1.0]`. */
+    val progress: Double
+        get() {
+            var totalW = 0.0
+            var doneW = 0.0
+            for (j in 0 until m) {
+                totalW += _priors[j]
+                if (stageCompleted[j]) {
+                    doneW += _priors[j]
+                } else if (j == activeIdx) {
+                    val cur = activeEta
+                    if (cur != null) {
+                        doneW += _priors[j] * cur.progress
+                    }
+                }
+            }
+            return (doneW / totalW).coerceIn(0.0, 1.0)
+        }
+
+    /** Whether all stages have completed. */
+    val isDone: Boolean
+        get() {
+            for (j in 0 until m) {
+                if (!stageCompleted[j]) return false
+            }
+            return true
+        }
+
+    /** Whether the pipeline clock is currently paused. */
+    val isPaused: Boolean
+        get() = !pausedAt.isNaN()
+
+    /** Recorded actual duration (seconds) of each completed stage, or `null` if unfinished. */
+    val stageDurations: List<Double?>
+        get() = _stageDurations.toList()
+
+    init {
+        require(priors.isNotEmpty()) { "priors must contain at least one stage" }
+        val parsed = DoubleArray(priors.size)
+        for (j in priors.indices) {
+            val v = priors[j]
+            require(v.isFinite() && v > 0.0) { "each prior must be finite and > 0, got $v" }
+            parsed[j] = v
+        }
+        require(smoothness.isFinite() && smoothness in 0.0..1.0) {
+            "smoothness must be in [0.0, 1.0], got $smoothness"
+        }
+        require(startTime == null || startTime.isFinite()) {
+            "startTime must be finite, got $startTime"
+        }
+
+        _priors = parsed
+        m = parsed.size
+        clockBase = startTime ?: 0.0
+        stageCompleted = BooleanArray(m)
+        _stageDurations = arrayOfNulls(m)
+        completedRatios = DoubleArray(m)
+        lastT = startTime ?: Double.NaN
+    }
+
+    private fun nowSeconds(): Double =
+        clockBase + originMark.elapsedNow().toDouble(DurationUnit.SECONDS)
+
+    private fun effectiveTime(timestamp: Double?): Double {
+        val rawT = timestamp ?: nowSeconds()
+        require(rawT.isFinite()) { "timestamp must be finite, got $timestamp" }
+        return if (!pausedAt.isNaN()) pausedAt - pausedTotal else rawT - pausedTotal
+    }
+
+    /** Pause the pipeline clock without inflating ETA. */
+    fun pause(timestamp: Double? = null) {
+        if (!pausedAt.isNaN()) return
+        val rawT = timestamp ?: nowSeconds()
+        require(rawT.isFinite()) { "timestamp must be finite, got $timestamp" }
+        pausedAt = rawT
+    }
+
+    /** Resume the pipeline clock after [pause]. */
+    fun resume(timestamp: Double? = null) {
+        if (pausedAt.isNaN()) return
+        val rawT = timestamp ?: nowSeconds()
+        require(rawT.isFinite()) { "timestamp must be finite, got $timestamp" }
+        if (rawT > pausedAt) {
+            pausedTotal += rawT - pausedAt
+        }
+        pausedAt = Double.NaN
+    }
+
+    /** Mark the currently active stage as complete and record its duration. */
+    fun finishStage(timestamp: Double? = null) {
+        if (activeIdx < 0 || activeEta == null) return
+        finishStageAtEffectiveTime(effectiveTime(timestamp))
+    }
+
+    private fun finishStageAtEffectiveTime(t: Double) {
+        val dur = max(t - activeStartT, 0.0)
+        val idx = activeIdx
+        if (!stageCompleted[idx]) {
+            stageCompleted[idx] = true
+            _stageDurations[idx] = dur
+            if (dur > 0.0) {
+                completedRatios[completedRatioCount++] = dur / _priors[idx]
+            }
+        }
+        activeEta = null
+        activeIdx = -1
+        lastT = t
+        if (isDone) {
+            dispEta = 0.0
+        }
+    }
+
+    /** Start stage [index] with its work [total] (auto-finishes previous active stage). */
+    fun startStage(
+        index: Int,
+        total: Double,
+        initial: Double = 0.0,
+        timestamp: Double? = null
+    ) {
+        require(index in 0 until m) { "stage index must be in [0, ${m - 1}], got $index" }
+        val t = effectiveTime(timestamp)
+        val nextEta = SmartEta(
+            total = total,
+            startTime = t,
+            smoothness = 0.0,
+            initial = initial
+        )
+        if (activeIdx >= 0 && activeEta != null) {
+            finishStageAtEffectiveTime(t)
+        }
+        activeIdx = index
+        activeStartT = t
+        activeEta = nextEta
+        lastT = t
+    }
+
+    /** Dynamically update total work of the currently active stage. */
+    fun setStageTotal(total: Double) {
+        val cur = activeEta ?: throw IllegalStateException("no active stage; call startStage() first")
+        cur.setTotal(total)
+    }
+
+    private fun computeFutureEta(curEl: Double, curFrac: Double, curRem: Double): Double {
+        var remPriors = 0.0
+        for (j in 0 until m) {
+            if (j != activeIdx && !stageCompleted[j]) {
+                remPriors += _priors[j]
+            }
+        }
+        if (remPriors <= 0.0) return 0.0
+
+        val curP = _priors[activeIdx]
+        val curRatio = (curEl + curRem) / curP
+
+        if (priorsAreSeconds) {
+            val n = completedRatioCount
+            val includeCur = curFrac > CUR_STAGE_FRAC_SEC
+            val totalN = n + if (includeCur) 1 else 0
+            val scale = if (totalN == 0) {
+                1.0
+            } else {
+                val logVals = DoubleArray(totalN)
+                val weights = DoubleArray(totalN)
+                var wTot = 0.0
+                var wLogSum = 0.0
+                for (j in 0 until n) {
+                    val lv = ln(max(completedRatios[j], MIN_RATIO))
+                    logVals[j] = lv
+                    weights[j] = 1.0
+                    wTot += 1.0
+                    wLogSum += lv
+                }
+                if (includeCur) {
+                    val lv = ln(max(curRatio, MIN_RATIO))
+                    val w = min(1.0, curFrac * CUR_STAGE_WEIGHT_MULT)
+                    logVals[n] = lv
+                    weights[n] = w
+                    wTot += w
+                    wLogSum += w * lv
+                }
+                val logMean = wLogSum / wTot
+                val effKappa = if (totalN >= 2) {
+                    var varSum = 0.0
+                    for (j in 0 until totalN) {
+                        val diff = logVals[j] - logMean
+                        varSum += weights[j] * diff * diff
+                    }
+                    val variance = varSum / wTot
+                    MULTI_KAPPA_BASE + MULTI_KAPPA_VAR_MULT * variance
+                } else {
+                    SINGLE_KAPPA_BASE + SINGLE_KAPPA_LOG_MULT * abs(logMean)
+                }
+                exp((wTot * logMean) / (wTot + effKappa))
+            }
+            return remPriors * scale
+        }
+
+        // Relative weights mode (no prior seconds, e.g. ML epochs).
+        val scale = if (completedRatioCount == 0) {
+            curRatio
+        } else {
+            var emaR = completedRatios[0]
+            for (j in 1 until completedRatioCount) {
+                val r = completedRatios[j]
+                emaR = if (j == 1 && completedRatios[0] > WARMUP_RATIO * r) {
+                    r
+                } else {
+                    (1.0 - EMA_ALPHA) * emaR + EMA_ALPHA * r
+                }
+            }
+
+            if (completedRatioCount == 1 &&
+                curFrac > WARMUP_LIVE_FRAC &&
+                completedRatios[0] > WARMUP_RATIO * curRatio
+            ) {
+                val wCur = min(WARMUP_LIVE_CAP, curFrac * WARMUP_LIVE_MULT)
+                (1.0 - wCur) * emaR + wCur * curRatio
+            } else if (curFrac > WEIGHT_CUR_FRAC) {
+                val wCur = WEIGHT_CUR_MULT * curFrac
+                (1.0 - wCur) * emaR + wCur * curRatio
+            } else {
+                emaR
+            }
+        }
+        return remPriors * scale
+    }
+
+    /** Update active stage progress and return total pipeline ETA in seconds. */
+    fun update(completed: Double, timestamp: Double? = null): Double? {
+        val cur = activeEta
+        if (cur == null || activeIdx < 0) {
+            throw IllegalStateException("no active stage; call startStage() first")
+        }
+        val t = effectiveTime(timestamp)
+        val dt = if (lastT.isNaN()) 0.0 else t - lastT
+        lastT = t
+
+        val curRem = cur.update(completed, t) ?: return etaSeconds
+        val curEl = max(t - activeStartT, 0.0)
+        val curFrac = cur.progress
+        val futureEta = computeFutureEta(curEl, curFrac, curRem)
+        val rawEta = curRem + futureEta
+
+        if (smoothness > 0.0 && !dispEta.isNaN() && dt > 0.0) {
+            val expected = max(dispEta - dt, 0.0)
+            val tauDisp = 1.0 + 6.0 * smoothness
+            val aDisp = 1.0 - exp(-dt / tauDisp)
+            dispEta = expected + aDisp * (rawEta - expected)
+        } else {
+            dispEta = rawEta
+        }
+
+        return dispEta
+    }
+
+    /** Advance active stage progress by [delta] and return total pipeline ETA. */
+    fun advance(delta: Double, timestamp: Double? = null): Double? {
+        val cur = activeEta ?: throw IllegalStateException("no active stage; call startStage() first")
+        return update(cur.completed + delta, timestamp)
+    }
+
+    /** Side-effect-free pipeline ETA query for high-frequency UI render loops. */
+    fun predict(timestamp: Double? = null): Double? {
+        if (isDone) return 0.0
+        val cur = activeEta
+        if (cur == null || activeIdx < 0) return etaSeconds
+        val t = effectiveTime(timestamp)
+        val curRem = cur.predict(t) ?: return etaSeconds
+        val curEl = max(t - activeStartT, 0.0)
+        val curFrac = cur.progress
+        return curRem + computeFutureEta(curEl, curFrac, curRem)
+    }
+
+    /** Format current total pipeline ETA using the standard smart-eta formatter. */
+    fun formatEta(): String = SmartEta.formatEta(etaSeconds)
+
+    override fun toString(): String =
+        "StageEta(stage=$activeIdx/$m, ${formatPctOneDecimal(progress)}%, eta=${formatEta()})"
+
+    companion object {
+        // Core tuned constants (exact 1:1 parity across all language ports).
+        private const val MIN_RATIO = 1e-4
+        private const val CUR_STAGE_FRAC_SEC = 0.12
+        private const val CUR_STAGE_WEIGHT_MULT = 1.15
+        private const val MULTI_KAPPA_BASE = 0.12
+        private const val MULTI_KAPPA_VAR_MULT = 3.5
+        private const val SINGLE_KAPPA_BASE = 0.45
+        private const val SINGLE_KAPPA_LOG_MULT = 0.35
+        private const val WARMUP_RATIO = 1.5
+        private const val EMA_ALPHA = 0.45
+        private const val WARMUP_LIVE_FRAC = 0.25
+        private const val WARMUP_LIVE_MULT = 1.2
+        private const val WARMUP_LIVE_CAP = 0.85
+        private const val WEIGHT_CUR_FRAC = 0.20
+        private const val WEIGHT_CUR_MULT = 0.30
+    }
+}

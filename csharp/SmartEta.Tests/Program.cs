@@ -207,6 +207,205 @@ internal static class Program
             Assert(ns < 50_000.0, "perf");
         });
 
+        Run("multifactor_exact_1_to_1_parity_against_spec_vectors", () =>
+        {
+            string vectorsPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "spec", "test_vectors.json"));
+            Assert(File.Exists(vectorsPath), $"Missing {vectorsPath}");
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(vectorsPath));
+            JsonElement cases = doc.RootElement.GetProperty("multifactor_cases");
+            Assert(cases.GetArrayLength() >= 3, "expected >= 3 multifactor vector cases");
+
+            foreach (JsonElement c in cases.EnumerateArray())
+            {
+                string name = c.GetProperty("name").GetString()!;
+                var totalsEl = c.GetProperty("totals");
+                var totals = new double[totalsEl.GetArrayLength()];
+                for (int i = 0; i < totals.Length; i++)
+                    totals[i] = totalsEl[i].GetDouble();
+                double smoothness = c.TryGetProperty("smoothness", out var sm) ? sm.GetDouble() : 0.0;
+                double startTime = c.GetProperty("start_time").GetDouble();
+
+                var eta = new MultiFactorEtaEstimator(totals, smoothness: smoothness, startTime: startTime);
+                foreach (JsonElement step in c.GetProperty("steps").EnumerateArray())
+                {
+                    var compEl = step.GetProperty("completed");
+                    var comp = new double[compEl.GetArrayLength()];
+                    for (int i = 0; i < comp.Length; i++)
+                        comp[i] = compEl[i].GetDouble();
+                    double ts = step.GetProperty("timestamp").GetDouble();
+                    string expFmt = step.GetProperty("expected_formatted").GetString()!;
+                    double? outVal = eta.Update(comp, ts);
+
+                    JsonElement expEl = step.GetProperty("expected_eta");
+                    if (expEl.ValueKind == JsonValueKind.Null)
+                    {
+                        Assert(!outVal.HasValue, $"{name} @ t={ts} expected null");
+                    }
+                    else
+                    {
+                        double exp = expEl.GetDouble();
+                        Assert(outVal.HasValue, $"{name} @ t={ts} returned null");
+                        double diff = Math.Abs(outVal!.Value - exp);
+                        double tol = Math.Max(1e-6, Math.Abs(exp) * 1e-6);
+                        Assert(diff <= tol, $"{name} @ t={ts}: got {outVal}, expected {exp}");
+                    }
+                    Assert(eta.FormatEta() == expFmt, $"{name} format @ t={ts}: got {eta.FormatEta()}, expected {expFmt}");
+                }
+            }
+        });
+
+        Run("stage_exact_1_to_1_parity_against_spec_vectors", () =>
+        {
+            string vectorsPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "spec", "test_vectors.json"));
+            Assert(File.Exists(vectorsPath), $"Missing {vectorsPath}");
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(vectorsPath));
+            JsonElement cases = doc.RootElement.GetProperty("stage_cases");
+            Assert(cases.GetArrayLength() >= 3, "expected >= 3 stage vector cases");
+
+            foreach (JsonElement c in cases.EnumerateArray())
+            {
+                string name = c.GetProperty("name").GetString()!;
+                var priorsEl = c.GetProperty("priors");
+                var priors = new double[priorsEl.GetArrayLength()];
+                for (int i = 0; i < priors.Length; i++)
+                    priors[i] = priorsEl[i].GetDouble();
+                bool priorsAreSeconds = c.GetProperty("priors_are_seconds").GetBoolean();
+                double smoothness = c.TryGetProperty("smoothness", out var sm) ? sm.GetDouble() : 0.0;
+
+                var eta = new StageEtaEstimator(priors, priorsAreSeconds: priorsAreSeconds, smoothness: smoothness);
+                foreach (JsonElement step in c.GetProperty("steps").EnumerateArray())
+                {
+                    string action = step.GetProperty("action").GetString()!;
+                    double ts = step.GetProperty("timestamp").GetDouble();
+                    double? outVal = null;
+
+                    if (action == "start")
+                    {
+                        int idx = step.GetProperty("index").GetInt32();
+                        double total = step.GetProperty("total").GetDouble();
+                        eta.StartStage(idx, total, timestamp: ts);
+                        continue;
+                    }
+                    else if (action == "update")
+                    {
+                        double comp = step.GetProperty("completed").GetDouble();
+                        outVal = eta.Update(comp, ts);
+                    }
+                    else if (action == "finish")
+                    {
+                        eta.FinishStage(ts);
+                        outVal = eta.EtaSeconds;
+                    }
+
+                    string expFmt = step.GetProperty("expected_formatted").GetString()!;
+                    JsonElement expEl = step.GetProperty("expected_eta");
+                    if (expEl.ValueKind == JsonValueKind.Null)
+                    {
+                        Assert(!outVal.HasValue, $"{name} @ t={ts} expected null");
+                    }
+                    else
+                    {
+                        double exp = expEl.GetDouble();
+                        Assert(outVal.HasValue, $"{name} @ t={ts} returned null");
+                        double diff = Math.Abs(outVal!.Value - exp);
+                        double tol = Math.Max(1e-6, Math.Abs(exp) * 1e-6);
+                        Assert(diff <= tol, $"{name} @ t={ts}: got {outVal}, expected {exp}");
+                    }
+                    Assert(eta.FormatEta() == expFmt, $"{name} format @ t={ts}: got {eta.FormatEta()}, expected {expFmt}");
+                }
+            }
+        });
+
+        Run("multifactor_lifecycle_and_validation", () =>
+        {
+            AssertThrows<ArgumentException>(() => new MultiFactorEtaEstimator(Array.Empty<double>()), "empty totals");
+            AssertThrows<ArgumentOutOfRangeException>(() => new MultiFactorEtaEstimator(new[] { -1.0 }), "neg total");
+            AssertThrows<ArgumentOutOfRangeException>(() => new MultiFactorEtaEstimator(new[] { 10.0 }, smoothness: 1.5), "bad smoothness");
+            AssertThrows<ArgumentException>(() => new MultiFactorEtaEstimator(new[] { 10.0, 20.0 }, initial: new[] { 1.0 }), "bad initial len");
+
+            var eta = new MultiFactorEtaEstimator(new[] { 100.0, 200.0 }, startTime: 0.0);
+            Assert(!eta.IsDone && !eta.IsPaused && !eta.IsStalled && eta.EtaSeconds == null, "init state");
+            Assert(eta.FormatEta() == "--:--", "init format");
+
+            double? e1 = eta.Advance(new[] { 25.0, 50.0 }, timestamp: 5.0);
+            Assert(e1.HasValue && Math.Abs(e1.Value - 15.0) < 1e-6, "advance e1");
+            Assert(Math.Abs(eta.Progress - 0.25) < 1e-9, "progress");
+            Assert(Math.Abs(eta.Elapsed - 5.0) < 1e-9, "elapsed");
+            Assert(eta.Weights.Count == 2 && eta.Weights[0] > 0.0, "weights");
+
+            double? p1 = eta.Predict(timestamp: 7.0);
+            Assert(p1.HasValue && Math.Abs(p1.Value - 13.0) < 1e-6, "predict countdown");
+            Assert(eta.EtaSeconds == e1, "predict side-effect free");
+
+            // Pause and resume
+            eta.Pause(timestamp: 6.0);
+            Assert(eta.IsPaused, "is paused");
+            double? pausedPred = eta.Predict(timestamp: 100.0);
+            Assert(pausedPred.HasValue && Math.Abs(pausedPred.Value - 14.0) < 1e-6, "paused predict frozen");
+            eta.Resume(timestamp: 106.0);
+            Assert(!eta.IsPaused, "resumed");
+            double? afterResume = eta.Advance(new[] { 25.0, 50.0 }, timestamp: 110.0);
+            Assert(afterResume.HasValue && Math.Abs(afterResume.Value - 10.0) < 1e-6, "eta unaffected by pause");
+
+            // Stall detection
+            eta.Update(new[] { 50.0, 100.0 }, timestamp: 113.0);
+            Assert(eta.IsStalled, "stalled after >= 2s");
+
+            // Dynamic totals
+            eta.SetTotals(new[] { 200.0, 400.0 });
+            Assert(Math.Abs(eta.Progress - 0.25) < 1e-9, "progress after SetTotals");
+
+            // Complete
+            double? doneEta = eta.Update(new[] { 200.0, 400.0 }, timestamp: 120.0);
+            Assert(doneEta == 0.0 && eta.IsDone && !eta.IsStalled && eta.Predict(125.0) == 0.0, "done");
+
+            // Reset
+            eta.Reset(totals: new[] { 50.0 }, initial: new[] { 10.0 }, startTime: 200.0);
+            Assert(!eta.IsDone && eta.Weights.Count == 1 && Math.Abs(eta.Progress - 0.2) < 1e-9, "reset");
+        });
+
+        Run("stage_lifecycle_and_validation", () =>
+        {
+            AssertThrows<ArgumentException>(() => new StageEtaEstimator(Array.Empty<double>()), "empty priors");
+            AssertThrows<ArgumentOutOfRangeException>(() => new StageEtaEstimator(new[] { 0.0 }), "zero prior");
+            AssertThrows<ArgumentOutOfRangeException>(() => new StageEtaEstimator(new[] { 1.0 }, smoothness: -0.1), "bad smoothness");
+
+            var stage = new StageEtaEstimator(new[] { 10.0, 20.0 }, priorsAreSeconds: true, startTime: 0.0);
+            Assert(stage.StageCount == 2 && stage.StageIndex == -1 && !stage.IsDone && !stage.IsPaused, "init stage");
+            AssertThrows<InvalidOperationException>(() => stage.Update(1.0, 1.0), "update before start");
+            AssertThrows<InvalidOperationException>(() => stage.Advance(1.0, 1.0), "advance before start");
+            AssertThrows<InvalidOperationException>(() => stage.SetStageTotal(10.0), "set total before start");
+            AssertThrows<ArgumentOutOfRangeException>(() => stage.StartStage(2, 100.0, timestamp: 0.0), "bad index");
+
+            stage.StartStage(0, 100.0, timestamp: 0.0);
+            Assert(stage.StageIndex == 0, "stage 0 active");
+            double? e1 = stage.Advance(50.0, timestamp: 5.0);
+            Assert(e1.HasValue && stage.StageEtaSeconds.HasValue, "stage 0 eta");
+            Assert(stage.Progress > 0.1 && stage.Progress < 0.2, "weighted progress");
+
+            // Pause & resume
+            stage.Pause(timestamp: 6.0);
+            Assert(stage.IsPaused, "stage paused");
+            stage.Resume(timestamp: 26.0);
+            Assert(!stage.IsPaused, "stage resumed");
+
+            // Dynamic stage total
+            stage.SetStageTotal(200.0);
+            double? pred = stage.Predict(timestamp: 27.0);
+            Assert(pred.HasValue && pred.Value > 0.0, "stage predict");
+
+            // Auto-finish stage 0 on starting stage 1
+            stage.StartStage(1, 50.0, timestamp: 30.0);
+            Assert(stage.StageIndex == 1, "stage 1 active");
+            Assert(stage.StageDurations[0].HasValue && Math.Abs(stage.StageDurations[0]!.Value - 10.0) < 1e-9, "stage 0 dur excluding pause");
+            Assert(!stage.StageDurations[1].HasValue, "stage 1 unfinished");
+
+            stage.Update(50.0, timestamp: 50.0);
+            stage.FinishStage(timestamp: 50.0);
+            Assert(stage.IsDone && stage.EtaSeconds == 0.0 && stage.Predict(60.0) == 0.0 && stage.FormatEta() == "0s", "all stages done");
+            Assert(stage.StageDurations[1].HasValue && Math.Abs(stage.StageDurations[1]!.Value - 20.0) < 1e-9, "stage 1 dur");
+        });
+
         Console.WriteLine($"\nAll {_passed} C# tests passed!");
         return 0;
     }
