@@ -1,6 +1,6 @@
 [project]
 name = "smart-eta"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency, empirically tuned ETA and speed estimator for progress bars and downloads"
 readme = "README.md"
 authors = [{ name = "QubaPra" }]
