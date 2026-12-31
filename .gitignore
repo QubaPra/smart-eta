@@ -15,6 +15,14 @@ ts/dist/
 rust/target/
 rust/Cargo.lock
 
+# C# / .NET
+**/bin/
+**/obj/
+*.nupkg
+*.snupkg
+.vs/
+*.user
+
 # OS / IDE
 .DS_Store
 Thumbs.db

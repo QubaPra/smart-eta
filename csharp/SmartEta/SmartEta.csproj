@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <DebugType>embedded</DebugType>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+
+    <!-- NuGet Package Metadata -->
+    <PackageId>SmartEta</PackageId>
+    <Version>0.1.0</Version>
+    <Description>Zero-dependency, scientifically benchmarked ETA and speed estimator for progress bars, downloads, and Unity/Godot/.NET apps</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageTags>eta;progress-bar;download;time-estimation;unity;dotnet;zero-dependency</PackageTags>
+  </PropertyGroup>
+
+</Project>
