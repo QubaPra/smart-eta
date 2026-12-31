@@ -1,6 +1,12 @@
 # smart-eta
 
 [![CI](https://github.com/QubaPra/smart-eta/actions/workflows/ci.yml/badge.svg)](https://github.com/QubaPra/smart-eta/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/QubaPra/smart-eta?label=OpenSSF%20Scorecard)](https://scorecard.dev/viewer/?uri=github.com/QubaPra/smart-eta)
+[![PyPI](https://img.shields.io/pypi/v/smart-eta.svg)](https://pypi.org/project/smart-eta/)
+[![npm](https://img.shields.io/npm/v/@qubapra/smart-eta.svg)](https://www.npmjs.com/package/@qubapra/smart-eta)
+[![crates.io](https://img.shields.io/crates/v/smart-eta.svg)](https://crates.io/crates/smart-eta)
+[![NuGet](https://img.shields.io/nuget/v/SmartEta.svg)](https://www.nuget.org/packages/SmartEta)
+[![Go Reference](https://pkg.go.dev/badge/github.com/QubaPra/smart-eta/go.svg)](https://pkg.go.dev/github.com/QubaPra/smart-eta/go)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/QubaPra/smart-eta/blob/main/LICENSE)
 
 Zero-dependency, empirically tuned ETA estimator for downloads, file transfers, builds, and progress bars.
@@ -85,8 +91,7 @@ All ports share the exact same 19 tuned constants, edge-case handling (NaN/Inf, 
 
 ## Quick start by language
 
-<details>
-<summary><b>Python</b></summary>
+### Python
 
 ```python
 from smart_eta import SmartETA
@@ -95,10 +100,8 @@ eta = SmartETA(total=5_000_000_000, smoothness=0.0)
 eta.update(50_000_000)
 print(f"{eta.progress * 100:.1f}% | ETA: {eta.format_eta()} | {eta.format_speed()}")
 ```
-</details>
 
-<details>
-<summary><b>TypeScript / JavaScript</b></summary>
+### TypeScript / JavaScript
 
 ```ts
 import { SmartETA } from "@qubapra/smart-eta";
@@ -107,10 +110,8 @@ const eta = new SmartETA(5_000_000_000, { smoothness: 0.0 });
 eta.update(50_000_000);
 console.log(`${(eta.progress * 100).toFixed(1)}% | ETA: ${eta.formatEta()} | ${eta.formatSpeed()}`);
 ```
-</details>
 
-<details>
-<summary><b>Rust</b></summary>
+### Rust
 
 ```rust
 use smart_eta::SmartEta;
@@ -119,10 +120,8 @@ let mut eta = SmartEta::new(5_000_000_000.0);
 eta.update(50_000_000.0);
 println!("{:.1}% | ETA: {} | {}", eta.progress() * 100.0, eta.format_eta(), eta.format_speed("B"));
 ```
-</details>
 
-<details>
-<summary><b>C# (.NET / Unity / Godot)</b></summary>
+### C# (.NET / Unity / Godot)
 
 ```csharp
 using SmartEta;
@@ -131,10 +130,8 @@ var eta = new SmartEtaEstimator(5_000_000_000.0);
 eta.Update(50_000_000.0);
 Console.WriteLine($"{eta.Progress * 100:F1}% | ETA: {eta.FormatEta()} | {eta.FormatSpeed()}");
 ```
-</details>
 
-<details>
-<summary><b>Go</b></summary>
+### Go
 
 ```go
 import (
@@ -146,10 +143,8 @@ est := smarteta.MustNew(5_000_000_000.0)
 est.Update(50_000_000.0)
 fmt.Printf("%.1f%% | ETA: %s | %s\n", est.Progress()*100, est.FormatEta(), est.FormatSpeed("B"))
 ```
-</details>
 
-<details>
-<summary><b>C99 / C++17 (single header)</b></summary>
+### C99 / C++17 (single header)
 
 ```cpp
 #include "smart_eta.h"
@@ -159,10 +154,8 @@ smart_eta::Estimator est(5e9);
 est.update(5e7);
 std::cout << est.format_eta() << " | " << est.format_speed() << "\n";
 ```
-</details>
 
-<details>
-<summary><b>Java 8+ / Android API 21+</b></summary>
+### Java 8+ / Android API 21+
 
 ```java
 import io.smarteta.SmartEta;
@@ -171,10 +164,8 @@ SmartEta eta = new SmartEta(5_000_000_000.0);
 eta.update(50_000_000.0);
 System.out.println(eta.formatEta() + " | " + eta.formatSpeed());
 ```
-</details>
 
-<details>
-<summary><b>Kotlin / Android / KMP</b></summary>
+### Kotlin / Android / KMP
 
 ```kotlin
 import io.smarteta.SmartEta
@@ -183,7 +174,6 @@ val eta = SmartEta(total = 5_000_000_000.0)
 eta.update(50_000_000.0)
 println("${eta.formatEta()} | ${eta.formatSpeed()}")
 ```
-</details>
 
 ## Options
 
