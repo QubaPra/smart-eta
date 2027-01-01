@@ -367,3 +367,35 @@ func TestStageLifecycleAndValidation(t *testing.T) {
 	live.Resume()
 	live.FinishStage()
 }
+
+func TestV13OutlierRejectionAndStageColdStart(t *testing.T) {
+	// MultiFactor Student-t EKF: single outlier tick should not blow up ETA.
+	st := 0.0
+	mf := smarteta.MustNewMultiFactor([]float64{1000.0, 1000.0}, smarteta.MultiFactorOptions{
+		StartTime: &st,
+	})
+	for i := 1; i <= 5; i++ {
+		if _, ok, err := mf.UpdateAt([]float64{float64(i * 50), float64(i * 50)}, float64(i)); err != nil || !ok {
+			t.Fatalf("steady step %d failed: ok=%v err=%v", i, ok, err)
+		}
+	}
+	etaBefore, _ := mf.ETASeconds()
+	// Single 10x slow tick (av lock / GC pause): 1-tick outlier stays below 2-streak deadzone.
+	etaSpike, okSpike, err := mf.UpdateAt([]float64{300.0, 300.0}, 15.0)
+	if err != nil || !okSpike || etaSpike > etaBefore*3.0 {
+		t.Fatalf("single outlier inflated ETA too much: before=%v after=%v err=%v", etaBefore, etaSpike, err)
+	}
+
+	// Stage cold-start prior smoothly anchors very early active-stage progress.
+	stg := smarteta.MustNewStage([]float64{20.0, 30.0}, smarteta.StageOptions{
+		PriorsAreSeconds: true,
+	})
+	if err := stg.StartStageAt(0, 1000.0, 0.0); err != nil {
+		t.Fatalf("StartStageAt error: %v", err)
+	}
+	// Very early noisy spike (1% done in 0.01s -> raw stage ETA ~1s, prior says ~20s).
+	etaEarly, okEarly, err := stg.UpdateAt(10.0, 0.01)
+	if err != nil || !okEarly || etaEarly < 35.0 || etaEarly > 55.0 {
+		t.Fatalf("cold-start prior did not anchor early stage ETA: got=%v ok=%v err=%v", etaEarly, okEarly, err)
+	}
+}

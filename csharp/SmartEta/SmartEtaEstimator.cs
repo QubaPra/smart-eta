@@ -70,6 +70,10 @@ namespace SmartEta
         public bool IsFinished { get; }
         /// <summary>Human-readable formatted ETA string (defaults to <c>"--:--"</c> on <c>default(EtaSnapshot)</c>).</summary>
         public string EtaFormatted => _etaFormatted ?? "--:--";
+        /// <summary>Calibrated 10th-percentile lower ETA bound in seconds, or null if unavailable.</summary>
+        public double? EtaP10 { get; }
+        /// <summary>Calibrated 90th-percentile upper ETA bound in seconds, or null if unavailable.</summary>
+        public double? EtaP90 { get; }
 
         /// <summary>Creates an immutable <see cref="EtaSnapshot"/>.</summary>
         public EtaSnapshot(
@@ -82,7 +86,9 @@ namespace SmartEta
             double? speed,
             bool isStalled,
             bool isFinished,
-            string etaFormatted)
+            string etaFormatted,
+            double? etaP10 = null,
+            double? etaP90 = null)
         {
             Completed = completed;
             Total = total;
@@ -94,6 +100,8 @@ namespace SmartEta
             IsStalled = isStalled;
             IsFinished = isFinished;
             _etaFormatted = etaFormatted ?? "--:--";
+            EtaP10 = etaP10;
+            EtaP90 = etaP90;
         }
 
         /// <inheritdoc />
@@ -107,7 +115,9 @@ namespace SmartEta
             && Nullable.Equals(Speed, other.Speed)
             && IsStalled == other.IsStalled
             && IsFinished == other.IsFinished
-            && string.Equals(EtaFormatted, other.EtaFormatted, StringComparison.Ordinal);
+            && string.Equals(EtaFormatted, other.EtaFormatted, StringComparison.Ordinal)
+            && Nullable.Equals(EtaP10, other.EtaP10)
+            && Nullable.Equals(EtaP90, other.EtaP90);
 
         /// <inheritdoc />
         public override bool Equals(object? obj) => obj is EtaSnapshot other && Equals(other);
@@ -126,6 +136,8 @@ namespace SmartEta
                 hash = hash * 31 + IsStalled.GetHashCode();
                 hash = hash * 31 + IsFinished.GetHashCode();
                 hash = hash * 31 + StringComparer.Ordinal.GetHashCode(EtaFormatted);
+                hash = hash * 31 + (EtaP10.HasValue ? EtaP10.Value.GetHashCode() : 0);
+                hash = hash * 31 + (EtaP90.HasValue ? EtaP90.Value.GetHashCode() : 0);
                 return hash;
             }
         }
@@ -180,6 +192,12 @@ namespace SmartEta
         private const double StallBeta = 2.1296;
         private const double StallDutyWeight = 0.2832;
         private const double JensenBoost = 0.0384;
+        private const double UncQUpInit = 1.282 * 1.25;
+        private const double UncQLoInit = 1.282 * 2.00;
+        private const double UncAciGammaS = 0.12;
+        private const double UncAciGammaM = 0.15;
+        private static readonly double LomaxP10Mult = Math.Pow(1.0 - 0.10, -1.0 / StallBeta) - 1.0;
+        private static readonly double LomaxP90Mult = Math.Pow(1.0 - 0.90, -1.0 / StallBeta) - 1.0;
 
         /// <summary>Configured UI display smoothing in [0.0, 1.0].</summary>
         public double Smoothness { get; }
@@ -198,6 +216,12 @@ namespace SmartEta
 
         /// <summary>Estimated remaining seconds, or null if not yet available.</summary>
         public double? EtaSeconds { get; private set; }
+
+        /// <summary>Calibrated 10th-percentile lower ETA bound in seconds, or null if not yet available.</summary>
+        public double? EtaP10 { get; private set; }
+
+        /// <summary>Calibrated 90th-percentile upper ETA bound in seconds, or null if not yet available.</summary>
+        public double? EtaP90 { get; private set; }
 
         /// <summary>Estimated effective speed (units/sec), or null if not yet available.</summary>
         public double? EstimatedSpeed { get; private set; }
@@ -265,6 +289,26 @@ namespace SmartEta
         private double _lowFlowVEma;
         private double _lowFlowVVar;
 
+        private double _uncBDc;
+        private double _uncBDt;
+        private double _uncMuX;
+        private double _uncPrevXb;
+        private bool _uncHasXb;
+        private double _uncSigX2;
+        private double _uncSigDiff2;
+        private double _uncNB;
+        private double _uncTheta;
+        private double _uncQUp;
+        private double _uncQLo;
+        private double? _uncSlotST;
+        private double _uncSlotSC;
+        private double _uncSlotSV;
+        private double _uncSlotSSig;
+        private double? _uncSlotMT;
+        private double _uncSlotMC;
+        private double _uncSlotMV;
+        private double _uncSlotMSig;
+
         /// <summary>Creates a new <see cref="SmartEtaEstimator"/> with optional configuration.</summary>
         public SmartEtaEstimator(double total, SmartEtaOptions options = default)
         {
@@ -288,6 +332,25 @@ namespace SmartEta
 
         private static double NowSeconds() =>
             Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+
+        private static double OuPhi(double x)
+        {
+            if (x < 1e-3)
+                return 1.0 - 0.5 * x + (x * x) / 6.0;
+            if (x > 40.0)
+                return 1.0 / x;
+            return (1.0 - Math.Exp(-x)) / x;
+        }
+
+        private static double OuG(double x)
+        {
+            if (x < 0.02)
+                return (2.0 / 3.0) * x - 0.5 * x * x + (7.0 / 30.0) * x * x * x;
+            if (x > 35.0)
+                return (2.0 * x - 3.0) / (x * x);
+            double ex = Math.Exp(-x);
+            return (2.0 * x - 3.0 + 4.0 * ex - ex * ex) / (x * x);
+        }
 
         /// <summary>
         /// Reset estimator state for a new task (preserves <see cref="Smoothness"/> and <see cref="MinUpdateInterval"/>).
@@ -356,6 +419,28 @@ namespace SmartEta
             ElapsedSeconds = 0.0;
             EstimatedSpeed = null;
             EtaSeconds = initEta;
+            EtaP10 = initEta;
+            EtaP90 = initEta;
+
+            _uncBDc = 0.0;
+            _uncBDt = 0.0;
+            _uncMuX = 0.0;
+            _uncPrevXb = 0.0;
+            _uncHasXb = false;
+            _uncSigX2 = 0.12;
+            _uncSigDiff2 = 0.015;
+            _uncNB = 0.0;
+            _uncTheta = 0.05;
+            _uncQUp = UncQUpInit;
+            _uncQLo = UncQLoInit;
+            _uncSlotST = null;
+            _uncSlotSC = 0.0;
+            _uncSlotSV = 0.0;
+            _uncSlotSSig = 0.06;
+            _uncSlotMT = null;
+            _uncSlotMC = 0.0;
+            _uncSlotMV = 0.0;
+            _uncSlotMSig = 0.06;
         }
 
         /// <summary>Dynamically update <see cref="Total"/> mid-run without resetting learned speed.</summary>
@@ -372,6 +457,8 @@ namespace SmartEta
                 _baseEta = 0.0;
                 _smoothTEnd = _lastT;
                 EtaSeconds = 0.0;
+                EtaP10 = 0.0;
+                EtaP90 = 0.0;
                 return 0.0;
             }
 
@@ -383,6 +470,7 @@ namespace SmartEta
                     _baseEta = eta;
                     _smoothTEnd = _lastT + eta;
                     EtaSeconds = eta;
+                    ComputeUncertaintyBounds(eta);
                     return eta;
                 }
             }
@@ -412,6 +500,10 @@ namespace SmartEta
             _lowFlowT0 += pauseDur;
             if (_smoothTEnd.HasValue)
                 _smoothTEnd = _smoothTEnd.Value + pauseDur;
+            if (_uncSlotST.HasValue)
+                _uncSlotST = _uncSlotST.Value + pauseDur;
+            if (_uncSlotMT.HasValue)
+                _uncSlotMT = _uncSlotMT.Value + pauseDur;
             _pausedAt = null;
         }
 
@@ -481,6 +573,8 @@ namespace SmartEta
                 _smoothTEnd = _lastT;
                 _baseEta = 0.0;
                 EtaSeconds = 0.0;
+                EtaP10 = 0.0;
+                EtaP90 = 0.0;
                 return 0.0;
             }
 
@@ -652,6 +746,8 @@ namespace SmartEta
                 _smoothTEnd = null;
                 _baseEta = null;
                 EtaSeconds = null;
+                EtaP10 = null;
+                EtaP90 = null;
                 return null;
             }
 
@@ -745,6 +841,8 @@ namespace SmartEta
                     _smoothTEnd = null;
                     _baseEta = null;
                     EtaSeconds = null;
+                    EtaP10 = null;
+                    EtaP90 = null;
                     EstimatedSpeed = null;
                     return null;
                 }
@@ -757,13 +855,144 @@ namespace SmartEta
                 _smoothTEnd = null;
                 _baseEta = null;
                 EtaSeconds = null;
+                EtaP10 = null;
+                EtaP90 = null;
                 return null;
             }
 
             double etaOut = ApplyDisplaySmoothing(rawEta, t, dt);
             _baseEta = etaOut;
             EtaSeconds = etaOut;
+            UpdateUncertainty(t, c, dc, dt, remaining, etaOut);
             return etaOut;
+        }
+
+        private double ComputeUncertaintyBounds(double etaVal)
+        {
+            double el = ElapsedSeconds > 0.5 ? ElapsedSeconds : 0.5;
+            double hVal = etaVal > 0.5 ? etaVal : 0.5;
+            double sigCap = Math.Min(Math.Max(_uncSigX2, 0.02), 2.0);
+            double xH = _uncTheta * hVal;
+            double varPath = sigCap * OuG(xH);
+            double phiH = OuPhi(xH);
+            double oneMinusPhi = 1.0 - phiH;
+            double varMean = (oneMinusPhi * oneMinusPhi) * (2.0 * sigCap / (_uncTheta * el + 1.5));
+            double varEarly = 0.08 * Math.Exp(-el / 12.0);
+            double sigEta = Math.Sqrt(Math.Max(varPath + varMean + varEarly, 0.0025));
+
+            if (IsStalled)
+            {
+                double stD = _stallDur;
+                double stP10 = (StallAlpha + stD) * LomaxP10Mult;
+                double stP90 = (StallAlpha + stD) * LomaxP90Mult;
+                double remStall = (StallAlpha + stD) / Math.Max(StallBeta - 1.0, 0.25);
+                double baseTr = Math.Max(etaVal - remStall, 0.0);
+                EtaP10 = baseTr * Math.Exp(-_uncQLo * sigEta) + stP10;
+                EtaP90 = baseTr * Math.Exp(_uncQUp * sigEta) + stP90;
+            }
+            else
+            {
+                EtaP10 = etaVal * Math.Exp(-_uncQLo * sigEta);
+                EtaP90 = Math.Min(etaVal * Math.Exp(_uncQUp * sigEta), 5.0 * etaVal + 60.0);
+            }
+            return sigEta;
+        }
+
+        private void UpdateUncertainty(double t, double c, double dc, double dt, double remaining, double etaOut)
+        {
+            if (dt > 0.0 && dc > 0.0 && !IsStalled)
+            {
+                _uncBDc += dc;
+                _uncBDt += dt;
+                if (_uncBDt >= 1.0)
+                {
+                    double vb = _uncBDc / _uncBDt;
+                    double xb = Math.Log(vb > Eps ? vb : Eps);
+                    double aMu = 1.0 - Math.Exp(-_uncBDt / 60.0);
+                    if (!_uncHasXb)
+                    {
+                        _uncMuX = xb;
+                        _uncHasXb = true;
+                    }
+                    else
+                    {
+                        double dx = xb - _uncMuX;
+                        _uncMuX += aMu * dx;
+                        _uncSigX2 = (1.0 - aMu) * _uncSigX2 + aMu * Math.Min(dx * dx, 4.0);
+                        double ddx = xb - _uncPrevXb;
+                        _uncSigDiff2 = (1.0 - aMu) * _uncSigDiff2 + aMu * Math.Min((ddx * ddx) / _uncBDt, 6.0);
+                        _uncNB += 1.0;
+                        double thRaw = _uncSigDiff2 / (2.0 * Math.Max(_uncSigX2, 0.02));
+                        _uncTheta = Math.Max(0.004, Math.Min(0.80, (_uncNB * thRaw + 8.0 * 0.05) / (_uncNB + 8.0)));
+                    }
+                    _uncPrevXb = xb;
+                    _uncBDc = 0.0;
+                    _uncBDt = 0.0;
+                }
+            }
+
+            double sigEta = ComputeUncertaintyBounds(etaOut);
+            double vPred = Math.Max(remaining / Math.Max(etaOut, 1e-6), Eps);
+            double sigSlot = sigEta > 0.06 ? sigEta : 0.06;
+
+            // 2-slot O(1) Adaptive Conformal Inference (3s & 15s)
+            if (!_uncSlotST.HasValue)
+            {
+                _uncSlotST = t;
+                _uncSlotSC = c;
+                _uncSlotSV = vPred;
+                _uncSlotSSig = sigSlot;
+            }
+            else if (t - _uncSlotST.Value >= 3.0)
+            {
+                double vReal = (c - _uncSlotSC) / (t - _uncSlotST.Value);
+                if (vReal > Eps)
+                {
+                    double zS = Math.Log(_uncSlotSV / vReal) / _uncSlotSSig;
+                    _uncQUp = Math.Max(0.70, Math.Min(3.8, _uncQUp + UncAciGammaS * ((zS > _uncQUp ? 1.0 : 0.0) - 0.10)));
+                    _uncQLo = Math.Max(0.70, Math.Min(3.8, _uncQLo + UncAciGammaS * (((-zS) > _uncQLo ? 1.0 : 0.0) - 0.10)));
+                }
+                _uncSlotST = t;
+                _uncSlotSC = c;
+                _uncSlotSV = vPred;
+                _uncSlotSSig = sigSlot;
+            }
+
+            if (!_uncSlotMT.HasValue)
+            {
+                _uncSlotMT = t;
+                _uncSlotMC = c;
+                _uncSlotMV = vPred;
+                _uncSlotMSig = sigSlot;
+            }
+            else if (t - _uncSlotMT.Value >= 15.0)
+            {
+                double vReal = (c - _uncSlotMC) / (t - _uncSlotMT.Value);
+                if (vReal > Eps)
+                {
+                    double zM = Math.Log(_uncSlotMV / vReal) / _uncSlotMSig;
+                    _uncQUp = Math.Max(0.70, Math.Min(3.8, _uncQUp + UncAciGammaM * ((zM > _uncQUp ? 1.0 : 0.0) - 0.10)));
+                    _uncQLo = Math.Max(0.70, Math.Min(3.8, _uncQLo + UncAciGammaM * (((-zM) > _uncQLo ? 1.0 : 0.0) - 0.10)));
+                }
+                _uncSlotMT = t;
+                _uncSlotMC = c;
+                _uncSlotMV = vPred;
+                _uncSlotMSig = sigSlot;
+            }
+        }
+
+        /// <summary>Try to retrieve the calibrated (EtaP10, EtaP90) uncertainty interval in seconds.</summary>
+        public bool TryGetEtaBounds(out double low, out double high)
+        {
+            if (EtaP10.HasValue && EtaP90.HasValue)
+            {
+                low = EtaP10.Value;
+                high = EtaP90.Value;
+                return true;
+            }
+            low = 0.0;
+            high = 0.0;
+            return false;
         }
 
         /// <summary>Return an immutable <see cref="EtaSnapshot"/> of current progress &amp; ETA.</summary>
@@ -777,13 +1006,30 @@ namespace SmartEta
             speed: EstimatedSpeed,
             isStalled: IsStalled,
             isFinished: IsFinished,
-            etaFormatted: FormatEta());
+            etaFormatted: FormatEta(),
+            etaP10: EtaP10,
+            etaP90: EtaP90);
 
         /// <summary>Format current ETA into a human-readable string (exact 1:1 parity with Python/TS/Rust).</summary>
         public string FormatEta() => FormatEta(EtaSeconds);
 
+        /// <summary>Format calibrated (EtaP10, EtaP90) interval (e.g. <c>1m 15s - 2m 10s</c>).</summary>
+        public string FormatEtaRange() => FormatEtaRange(EtaP10, EtaP90);
+
         /// <summary>Format estimated speed (culture-invariant, e.g. <c>42.5 MB/s</c>).</summary>
         public string FormatSpeed(string unit = "B") => FormatSpeed(EstimatedSpeed, unit);
+
+        /// <summary>Format calibrated ETA bounds into a concise range string (e.g. <c>1m 15s - 2m 10s</c>).</summary>
+        public static string FormatEtaRange(double? low, double? high)
+        {
+            if (!low.HasValue || !high.HasValue || !IsFinite(low.Value) || !IsFinite(high.Value))
+                return "--:--";
+            string sLo = FormatEta(low.Value);
+            string sHi = FormatEta(high.Value);
+            if (string.Equals(sLo, sHi, StringComparison.Ordinal))
+                return sLo;
+            return string.Concat(sLo, " - ", sHi);
+        }
 
         /// <summary>Format a remaining-time duration (seconds) into a human-readable string.</summary>
         public static string FormatEta(double? seconds)

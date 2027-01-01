@@ -1,8 +1,8 @@
 //! Self-contained unit & edge-case tests for crates.io packaging.
 
 use smart_eta::{
-    format_eta, format_speed, EtaSnapshot, MultiFactorEta, MultiFactorEtaOptions, SmartEta,
-    SmartEtaError, SmartEtaOptions, StageEta, StageEtaOptions,
+    format_eta, format_eta_range, format_speed, EtaSnapshot, MultiFactorEta,
+    MultiFactorEtaOptions, SmartEta, SmartEtaError, SmartEtaOptions, StageEta, StageEtaOptions,
 };
 use std::time::{Duration, Instant};
 
@@ -176,6 +176,14 @@ fn formatting_boundaries_negative_zero_and_display() {
     assert_eq!(format_eta(Some(86399.9)), "1d 00h");
     assert_eq!(format_eta(Some(90000.0)), "1d 01h");
 
+    assert_eq!(format_eta_range(None, Some(10.0)), "--:--");
+    assert_eq!(format_eta_range(Some(10.0), None), "--:--");
+    assert_eq!(format_eta_range(Some(f64::NAN), Some(10.0)), "--:--");
+    assert_eq!(format_eta_range(Some(10.0), Some(f64::INFINITY)), "--:--");
+    assert_eq!(format_eta_range(Some(0.0), Some(0.0)), "0s");
+    assert_eq!(format_eta_range(Some(10.1), Some(10.4)), "10s");
+    assert_eq!(format_eta_range(Some(30.8), Some(204.7)), "31s - 3m 25s");
+
     assert_eq!(format_speed(None, "B"), "-- B/s");
     assert_eq!(format_speed(Some(-0.0), "B"), "0.0 B/s");
     assert_eq!(format_speed(Some(2.5 * 1024_f64.powi(4)), "B"), "2.5 TB/s");
@@ -336,4 +344,82 @@ fn stage_eta_lifecycle_validation_pause_and_dynamic_total() {
     assert_eq!(st.progress(), 1.0);
     assert!((st.stage_durations()[1].unwrap() - 20.0).abs() < 1e-9);
     assert!(st.to_string().contains("StageEta("));
+}
+
+#[test]
+fn uncertainty_bounds_lifecycle_stall_pause_and_set_total() {
+    let mut eta = SmartEta::try_new(1000.0, SmartEtaOptions::new().with_start_time(0.0)).unwrap();
+    assert_eq!(eta.eta_p10(), None);
+    assert_eq!(eta.eta_p90(), None);
+    assert_eq!(eta.eta_bounds(), None);
+    assert_eq!(eta.format_eta_range(), "--:--");
+
+    let e1 = eta.update_at(100.0, 10.0).unwrap();
+    let (p10, p90) = eta.eta_bounds().unwrap();
+    assert!(p10 > 0.0 && p10 < e1 && e1 < p90);
+    assert_eq!(eta.eta_p10(), Some(p10));
+    assert_eq!(eta.eta_p90(), Some(p90));
+    let snap = eta.snapshot();
+    assert_eq!(snap.eta_p10, Some(p10));
+    assert_eq!(snap.eta_p90, Some(p90));
+    assert!(eta.format_eta_range().contains(" - "));
+
+    // Dynamic set_total updates bounds
+    let e_resized = eta.set_total(2000.0).unwrap().unwrap();
+    let (rp10, rp90) = eta.eta_bounds().unwrap();
+    assert!(rp10 > 0.0 && rp10 < e_resized && e_resized < rp90);
+
+    // Pause and resume shifts ACI slots cleanly
+    eta.pause_at(12.0);
+    eta.resume_at(22.0);
+    let _ = eta.update_at(200.0, 30.0).unwrap();
+    assert!(eta.eta_bounds().is_some());
+
+    // Stall uses Lomax quantiles
+    let _ = eta.update_at(200.0, 35.0).unwrap();
+    assert!(eta.is_stalled());
+    let (sp10, sp90) = eta.eta_bounds().unwrap();
+    assert!(sp10 > 0.0 && sp90 > sp10);
+
+    // Finish collapses bounds to 0s
+    let _ = eta.update_at(2000.0, 60.0).unwrap();
+    assert_eq!(eta.eta_bounds(), Some((0.0, 0.0)));
+    assert_eq!(eta.format_eta_range(), "0s");
+
+    // Reset clears bounds
+    eta.reset();
+    assert_eq!(eta.eta_bounds(), None);
+    assert_eq!(eta.format_eta_range(), "--:--");
+}
+
+#[test]
+fn multifactor_student_t_outlier_suppression_and_stage_drift() {
+    // Student-t suppresses single-tick stall/spike without blowing up alpha
+    let mut mf = MultiFactorEta::try_new(
+        &[1000.0, 1000.0],
+        MultiFactorEtaOptions::new().with_start_time(0.0),
+    )
+    .unwrap();
+    for step in 1..=10 {
+        let t = step as f64;
+        let _ = mf.update_at(&[t * 10.0, t * 10.0], t).unwrap();
+    }
+    let before = mf.eta_seconds().unwrap();
+    // Single 10x slower outlier tick
+    let after_outlier = mf.update_at(&[110.0, 110.0], 20.0).unwrap().unwrap();
+    assert!(after_outlier < before * 2.5);
+
+    // StageEta relative weights with thermal throttling drift across 6 epochs
+    let mut st = StageEta::new(&[1.0, 1.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+    let durs = [10.0, 11.0, 12.1, 13.3];
+    let mut t = 0.0;
+    for (idx, &d) in durs.iter().enumerate() {
+        st.start_stage_at(idx, 100.0, t).unwrap();
+        let _ = st.update_at(50.0, t + d * 0.5).unwrap();
+        let _ = st.update_at(100.0, t + d).unwrap();
+        t += d;
+    }
+    st.start_stage_at(4, 100.0, t).unwrap();
+    let est = st.update_at(50.0, t + 7.3).unwrap().unwrap();
+    assert!(est.is_finite() && est > 15.0);
 }

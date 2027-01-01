@@ -62,12 +62,15 @@ internal static class Program
                     double comp = step.GetProperty("completed").GetDouble();
                     double ts = step.GetProperty("timestamp").GetDouble();
                     string expFmt = step.GetProperty("expected_formatted").GetString()!;
+                    string expRange = step.GetProperty("expected_range").GetString()!;
                     double? outVal = eta.Update(comp, ts);
 
                     JsonElement expEl = step.GetProperty("expected_eta");
                     if (expEl.ValueKind == JsonValueKind.Null)
                     {
                         Assert(!outVal.HasValue, $"{name} @ t={ts} expected null");
+                        Assert(!eta.EtaP10.HasValue && !eta.EtaP90.HasValue, $"{name} @ t={ts} expected null bounds");
+                        Assert(!eta.TryGetEtaBounds(out _, out _), $"{name} @ t={ts} TryGetEtaBounds expected false");
                     }
                     else
                     {
@@ -76,8 +79,21 @@ internal static class Program
                         double diff = Math.Abs(outVal!.Value - exp);
                         double tol = Math.Max(1e-6, Math.Abs(exp) * 1e-6);
                         Assert(diff <= tol, $"{name} @ t={ts}: got {outVal}, expected {exp}");
+
+                        double expP10 = step.GetProperty("expected_p10").GetDouble();
+                        double expP90 = step.GetProperty("expected_p90").GetDouble();
+                        Assert(eta.EtaP10.HasValue && eta.EtaP90.HasValue, $"{name} @ t={ts} bounds null");
+                        Assert(Math.Abs(eta.EtaP10!.Value - expP10) <= Math.Max(1e-6, Math.Abs(expP10) * 1e-6),
+                            $"{name} p10 @ t={ts}: got {eta.EtaP10}, expected {expP10}");
+                        Assert(Math.Abs(eta.EtaP90!.Value - expP90) <= Math.Max(1e-6, Math.Abs(expP90) * 1e-6),
+                            $"{name} p90 @ t={ts}: got {eta.EtaP90}, expected {expP90}");
+                        Assert(eta.TryGetEtaBounds(out double lo, out double hi) && lo == eta.EtaP10.Value && hi == eta.EtaP90.Value && lo <= hi,
+                            $"{name} TryGetEtaBounds @ t={ts}");
+                        var snap = eta.Snapshot();
+                        Assert(snap.EtaP10 == eta.EtaP10 && snap.EtaP90 == eta.EtaP90, $"{name} snapshot bounds @ t={ts}");
                     }
                     Assert(eta.FormatEta() == expFmt, $"{name} format @ t={ts}: got {eta.FormatEta()}, expected {expFmt}");
+                    Assert(eta.FormatEtaRange() == expRange, $"{name} range @ t={ts}: got {eta.FormatEtaRange()}, expected {expRange}");
                 }
             }
         });
@@ -155,6 +171,11 @@ internal static class Program
             Assert(SmartEtaEstimator.FormatEta(3599.9) == "1h 00m", "3599.9");
             Assert(SmartEtaEstimator.FormatEta(86399.9) == "1d 00h", "86399.9");
             Assert(SmartEtaEstimator.FormatEta(90000.0) == "1d 01h", "90000");
+            Assert(SmartEtaEstimator.FormatEtaRange(null, 10.0) == "--:--", "range null lo");
+            Assert(SmartEtaEstimator.FormatEtaRange(10.0, null) == "--:--", "range null hi");
+            Assert(SmartEtaEstimator.FormatEtaRange(double.NaN, 10.0) == "--:--", "range nan");
+            Assert(SmartEtaEstimator.FormatEtaRange(0.0, 0.0) == "0s", "range collapsed 0s");
+            Assert(SmartEtaEstimator.FormatEtaRange(31.0, 205.0) == "31s - 3m 25s", "range distinct");
 
             // Must use decimal DOT even under pl-PL culture!
             Assert(SmartEtaEstimator.FormatSpeed(-0.0, "B") == "0.0 B/s", "-0.0");

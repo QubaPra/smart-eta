@@ -1,4 +1,4 @@
-export { SmartETA, formatEta, formatSpeed } from "./estimator.ts";
+export { SmartETA, formatEta, formatEtaRange, formatSpeed } from "./estimator.ts";
 export type { ETASnapshot, SmartETAOptions } from "./estimator.ts";
 export { MultiFactorETA } from "./multifactor.ts";
 export type { MultiFactorETAOptions, MultiFactorResetOptions } from "./multifactor.ts";

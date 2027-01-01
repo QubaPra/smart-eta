@@ -32,6 +32,9 @@ type testVectorStep struct {
 	Completed         float64  `json:"completed"`
 	ExpectedEta       *float64 `json:"expected_eta"`
 	ExpectedFormatted string   `json:"expected_formatted"`
+	ExpectedP10       *float64 `json:"expected_p10"`
+	ExpectedP90       *float64 `json:"expected_p90"`
+	ExpectedRange     string   `json:"expected_range"`
 }
 
 func TestExactParityAgainstSpecVectors(t *testing.T) {
@@ -65,14 +68,44 @@ func TestExactParityAgainstSpecVectors(t *testing.T) {
 					if ok {
 						t.Fatalf("step %d (t=%v): expected nil eta, got %v", i, step.Timestamp, eta)
 					}
+					if p10, p10Ok := est.ETAP10(); p10Ok {
+						t.Fatalf("step %d (t=%v): expected nil p10, got %v", i, step.Timestamp, p10)
+					}
+					if p90, p90Ok := est.ETAP90(); p90Ok {
+						t.Fatalf("step %d (t=%v): expected nil p90, got %v", i, step.Timestamp, p90)
+					}
+					if lo, hi, bOk := est.ETABounds(); bOk {
+						t.Fatalf("step %d (t=%v): expected nil bounds, got (%v, %v)", i, step.Timestamp, lo, hi)
+					}
 				} else {
 					if !ok || math.Abs(eta-*step.ExpectedEta) > 1e-6 {
 						t.Fatalf("step %d (t=%v): eta mismatch got=%v (ok=%v) want=%v", i, step.Timestamp, eta, ok, *step.ExpectedEta)
+					}
+					if step.ExpectedP10 != nil {
+						p10, p10Ok := est.ETAP10()
+						if !p10Ok || math.Abs(p10-*step.ExpectedP10) > 1e-6 {
+							t.Fatalf("step %d (t=%v): p10 mismatch got=%v (ok=%v) want=%v", i, step.Timestamp, p10, p10Ok, *step.ExpectedP10)
+						}
+					}
+					if step.ExpectedP90 != nil {
+						p90, p90Ok := est.ETAP90()
+						if !p90Ok || math.Abs(p90-*step.ExpectedP90) > 1e-6 {
+							t.Fatalf("step %d (t=%v): p90 mismatch got=%v (ok=%v) want=%v", i, step.Timestamp, p90, p90Ok, *step.ExpectedP90)
+						}
+					}
+					if step.ExpectedP10 != nil && step.ExpectedP90 != nil {
+						lo, hi, bOk := est.ETABounds()
+						if !bOk || math.Abs(lo-*step.ExpectedP10) > 1e-6 || math.Abs(hi-*step.ExpectedP90) > 1e-6 || lo > hi {
+							t.Fatalf("step %d (t=%v): bounds mismatch got=(%v, %v, %v) want=(%v, %v)", i, step.Timestamp, lo, hi, bOk, *step.ExpectedP10, *step.ExpectedP90)
+						}
 					}
 				}
 
 				if gotFmt := est.FormatEta(); gotFmt != step.ExpectedFormatted {
 					t.Fatalf("step %d (t=%v): formatted got=%q want=%q", i, step.Timestamp, gotFmt, step.ExpectedFormatted)
+				}
+				if gotRange := est.FormatETARange(); gotRange != step.ExpectedRange {
+					t.Fatalf("step %d (t=%v): range got=%q want=%q", i, step.Timestamp, gotRange, step.ExpectedRange)
 				}
 			}
 		})
@@ -316,7 +349,7 @@ func TestFormattingDurationSnapshotAndNegativeZero(t *testing.T) {
 	}
 
 	snap := est.Snapshot()
-	if snap.EtaSeconds == nil || snap.Speed == nil || !strings.Contains(snap.String(), "50.0%") {
+	if snap.EtaSeconds == nil || snap.Speed == nil || !snap.HasBounds || snap.ETAP10 > snap.ETAP90 || !strings.Contains(snap.String(), "50.0%") {
 		t.Fatalf("Snapshot unexpected: %+v", snap)
 	}
 	if _, err := json.Marshal(snap); err != nil {
@@ -324,8 +357,25 @@ func TestFormattingDurationSnapshotAndNegativeZero(t *testing.T) {
 	}
 
 	var zeroSnap smarteta.Snapshot
-	if !strings.Contains(zeroSnap.String(), "--:--") {
+	if zeroSnap.HasBounds || !strings.Contains(zeroSnap.String(), "--:--") {
 		t.Fatalf("zero Snapshot.String() unexpected: %q", zeroSnap.String())
+	}
+
+	// FormatETARange package helper edge cases.
+	if got := smarteta.FormatETARange(10.0, 20.0, false); got != "--:--" {
+		t.Fatalf("FormatETARange(invalid) = %q", got)
+	}
+	if got := smarteta.FormatETARange(math.NaN(), 20.0, true); got != "--:--" {
+		t.Fatalf("FormatETARange(NaN) = %q", got)
+	}
+	if got := smarteta.FormatETARange(10.0, math.Inf(1), true); got != "--:--" {
+		t.Fatalf("FormatETARange(Inf) = %q", got)
+	}
+	if got := smarteta.FormatETARange(0.0, 0.0, true); got != "0s" {
+		t.Fatalf("FormatETARange(0, 0) = %q", got)
+	}
+	if got := smarteta.FormatETARange(75.0, 130.0, true); got != "1m 15s - 2m 10s" {
+		t.Fatalf("FormatETARange(75, 130) = %q", got)
 	}
 }
 

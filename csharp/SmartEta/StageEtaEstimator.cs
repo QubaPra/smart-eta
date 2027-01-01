@@ -6,8 +6,9 @@ namespace SmartEta
 {
     /// <summary>
     /// Zero-dependency ETA estimator for multi-stage pipelines and ML training epochs.
-    /// Combines per-stage <see cref="SmartEtaEstimator"/> with consistency-gated Empirical
-    /// Bayes scaling for future stages.
+    /// Combines per-stage <see cref="SmartEtaEstimator"/> with Pure James-Stein SNR Empirical
+    /// Bayes shrinkage, Fenton-Wilkinson multi-stage sum correction, smooth cold-start boundary
+    /// prior, and shrunken linear drift tracking for relative-weight epochs.
     /// </summary>
     /// <remarks>
     /// Targets <c>netstandard2.0</c> (Unity, Godot, .NET 6-11, .NET Framework) with exact
@@ -18,12 +19,17 @@ namespace SmartEta
     {
         // Core tuned constants (shared across all language ports)
         private const double MinRatio = 1e-4;
-        private const double CurStageFracSec = 0.12;
-        private const double CurStageWeightMult = 1.15;
-        private const double MultiKappaBase = 0.12;
-        private const double MultiKappaVarMult = 3.5;
-        private const double SingleKappaBase = 0.45;
-        private const double SingleKappaLogMult = 0.35;
+        private const double ColdPriorFrac = 0.20;
+        private const double ColdPriorTau = 0.05;
+        private const double CurWeightHalf = 0.08;
+        private const double MinStallWeight = 0.25;
+        private const double SecCurFrac = 0.06;
+        private const double SecWarmupRatio = 1.6;
+        private const double SecWarmupWeight = 0.20;
+        private const double SingleSigmaBase = 0.50;
+        private const double SingleSigmaLogMult = 0.40;
+        private const double FwScale = 0.40;
+        private const double FwSigCap = 0.60;
         private const double WarmupRatio = 1.5;
         private const double EmaAlpha = 0.45;
         private const double WarmupLiveFrac = 0.25;
@@ -31,6 +37,9 @@ namespace SmartEta
         private const double WarmupLiveCap = 0.85;
         private const double WeightCurFrac = 0.20;
         private const double WeightCurMult = 0.30;
+        private const double DriftShrinkC = 2.5;
+        private const double DriftMin = -0.04;
+        private const double DriftMax = 0.05;
 
         private readonly double[] _priors;
         private readonly int _m;
@@ -40,9 +49,15 @@ namespace SmartEta
         private int _activeIdx;
         private SmartEtaEstimator? _activeEta;
         private double _activeStartT;
+        private int _activeStalledTicks;
+        private int _activeTotalTicks;
         private readonly bool[] _stageCompleted;
         private readonly double?[] _stageDurations;
         private readonly List<double> _completedRatios;
+        private readonly List<double> _completedLogRatios;
+        private readonly List<double> _completedWeights;
+        private readonly List<int> _completedIndices;
+        private double _lastScale;
         private double? _dispEta;
         private double? _lastT;
         private double? _pausedAt;
@@ -136,9 +151,15 @@ namespace SmartEta
             _activeIdx = -1;
             _activeEta = null;
             _activeStartT = 0.0;
+            _activeStalledTicks = 0;
+            _activeTotalTicks = 0;
             _stageCompleted = new bool[_m];
             _stageDurations = new double?[_m];
             _completedRatios = new List<double>();
+            _completedLogRatios = new List<double>();
+            _completedWeights = new List<double>();
+            _completedIndices = new List<int>();
+            _lastScale = 1.0;
             _dispEta = null;
             _lastT = startTime;
             _pausedAt = null;
@@ -210,10 +231,19 @@ namespace SmartEta
                 _stageCompleted[idx] = true;
                 _stageDurations[idx] = dur;
                 if (dur > 0.0)
-                    _completedRatios.Add(dur / _priors[idx]);
+                {
+                    double rDone = dur / _priors[idx];
+                    double rho = 1.0 - (_activeStalledTicks / (double)Math.Max(_activeTotalTicks, 1));
+                    _completedRatios.Add(rDone);
+                    _completedLogRatios.Add(Math.Log(Math.Max(rDone, MinRatio)));
+                    _completedWeights.Add(Math.Max(MinStallWeight, rho * rho));
+                    _completedIndices.Add(idx);
+                }
             }
             _activeEta = null;
             _activeIdx = -1;
+            _activeStalledTicks = 0;
+            _activeTotalTicks = 0;
             _lastT = t;
             if (AllStagesCompleted())
                 _dispEta = 0.0;
@@ -231,6 +261,8 @@ namespace SmartEta
 
             _activeIdx = index;
             _activeStartT = t;
+            _activeStalledTicks = 0;
+            _activeTotalTicks = 0;
             _activeEta = new SmartEtaEstimator(
                 total,
                 new SmartEtaOptions(startTime: t, smoothness: 0.0, minUpdateInterval: 0.0, initial: initial));
@@ -245,114 +277,223 @@ namespace SmartEta
             _activeEta.SetTotal(total);
         }
 
-        private double ComputeFutureEta(double curEl, double curFrac, double curRem)
+        private void ComputeStageAndFuture(
+            double curEl,
+            double curFrac,
+            double curRem,
+            bool mutateScale,
+            out double curRemEff,
+            out double futureEta)
         {
-            double remPriors = 0.0;
+            double curP = _priors[_activeIdx];
+
+            // Cold-start prior ONLY when priorsAreSeconds is true
+            if (_priorsAreSeconds && curFrac < ColdPriorFrac)
+            {
+                double priorCurRem = Math.Max(curP * _lastScale - curEl, 0.0);
+                double lamCold = Math.Exp(-curFrac / ColdPriorTau);
+                curRemEff = (1.0 - lamCold) * curRem + lamCold * priorCurRem;
+            }
+            else
+            {
+                curRemEff = curRem;
+            }
+
+            var remList = new List<double>();
+            double pRem = 0.0;
             for (int j = 0; j < _m; j++)
             {
                 if (j != _activeIdx && !_stageCompleted[j])
-                    remPriors += _priors[j];
+                {
+                    remList.Add(_priors[j]);
+                    pRem += _priors[j];
+                }
             }
-            if (remPriors <= 0.0)
-                return 0.0;
+            if (pRem <= 0.0)
+            {
+                futureEta = 0.0;
+                return;
+            }
 
-            double curP = _priors[_activeIdx];
-            double curRatio = (curEl + curRem) / curP;
+            double curRatio = Math.Max((curEl + curRemEff) / curP, MinRatio);
+            double curRho = 1.0 - (_activeStalledTicks / (double)Math.Max(_activeTotalTicks, 1));
+            double wCurBase = (curFrac * curFrac) / (curFrac * curFrac + CurWeightHalf);
+            double wCur = wCurBase * Math.Max(MinStallWeight, curRho * curRho);
 
             if (_priorsAreSeconds)
             {
-                int nComp = _completedRatios.Count;
-                bool includeCur = curFrac > CurStageFracSec;
+                int nComp = _completedLogRatios.Count;
+                bool includeCur = curFrac > SecCurFrac;
                 int count = nComp + (includeCur ? 1 : 0);
 
+                var ys = new double[count];
+                var ws = new double[count];
+                for (int j = 0; j < nComp; j++)
+                {
+                    ys[j] = _completedLogRatios[j];
+                    ws[j] = _completedWeights[j];
+                }
+                if (_completedRatios.Count >= 2 && _completedRatios[0] > SecWarmupRatio * _completedRatios[1])
+                    ws[0] = Math.Min(ws[0], SecWarmupWeight);
+                if (includeCur)
+                {
+                    ys[nComp] = Math.Log(curRatio);
+                    ws[nComp] = wCur;
+                }
+
+                double wSum = 0.0;
+                for (int j = 0; j < count; j++)
+                    wSum += ws[j];
+
                 double scale;
-                if (count == 0)
+                if (wSum <= 1e-6)
                 {
                     scale = 1.0;
                 }
                 else
                 {
-                    var logVals = new double[count];
-                    var weights = new double[count];
-                    double wTot = 0.0;
-                    double wSumLog = 0.0;
-
-                    for (int j = 0; j < nComp; j++)
+                    double wySum = 0.0;
+                    double wSq = 0.0;
+                    for (int j = 0; j < count; j++)
                     {
-                        double lv = Math.Log(Math.Max(_completedRatios[j], MinRatio));
-                        logVals[j] = lv;
-                        weights[j] = 1.0;
-                        wTot += 1.0;
-                        wSumLog += lv;
+                        wySum += ws[j] * ys[j];
+                        wSq += ws[j] * ws[j];
                     }
-                    if (includeCur)
-                    {
-                        double lv = Math.Log(Math.Max(curRatio, MinRatio));
-                        double w = Math.Min(1.0, curFrac * CurStageWeightMult);
-                        logVals[nComp] = lv;
-                        weights[nComp] = w;
-                        wTot += w;
-                        wSumLog += w * lv;
-                    }
+                    double yBar = wySum / wSum;
+                    double nEff = (wSum * wSum) / Math.Max(wSq, 1e-9);
 
-                    double logMean = wSumLog / wTot;
-                    double effKappa;
-                    if (count >= 2)
+                    double sY2;
+                    double sigmaBar2;
+                    if (nEff >= 1.5 && count >= 2)
                     {
+                        double denom = Math.Max(wSum - wSq / wSum, 0.5);
                         double varSum = 0.0;
                         for (int j = 0; j < count; j++)
                         {
-                            double diff = logVals[j] - logMean;
-                            varSum += weights[j] * diff * diff;
+                            double diff = ys[j] - yBar;
+                            varSum += ws[j] * diff * diff;
                         }
-                        double varVal = varSum / wTot;
-                        effKappa = MultiKappaBase + MultiKappaVarMult * varVal;
+                        sY2 = varSum / denom;
+                        sigmaBar2 = sY2 / wSum;
                     }
                     else
                     {
-                        effKappa = SingleKappaBase + SingleKappaLogMult * Math.Abs(logMean);
+                        sY2 = 0.15;
+                        sigmaBar2 = SingleSigmaBase + SingleSigmaLogMult * Math.Abs(yBar);
                     }
-                    scale = Math.Exp((wTot * logMean) / (wTot + effKappa));
+
+                    double tau2 = Math.Max(0.0, yBar * yBar - sigmaBar2);
+                    double muEb = (tau2 + sigmaBar2) > 1e-9 ? (tau2 / (tau2 + sigmaBar2)) * yBar : 0.0;
+
+                    double deltaFw = 0.0;
+                    if (remList.Count >= 2 && sY2 > 1e-4 && nEff >= 1.5)
+                    {
+                        double pSqSum = 0.0;
+                        for (int j = 0; j < remList.Count; j++)
+                            pSqSum += remList[j] * remList[j];
+                        double hRem = pSqSum / (pRem * pRem);
+                        double sigCap = Math.Min(sY2, FwSigCap);
+                        deltaFw = FwScale * (0.5 * sigCap - 0.5 * Math.Log(1.0 + hRem * (Math.Exp(sigCap) - 1.0)));
+                    }
+                    scale = Math.Exp(muEb + deltaFw);
                 }
-                return remPriors * scale;
+
+                if (mutateScale)
+                    _lastScale = scale;
+                futureEta = pRem * scale;
+                return;
             }
 
-            // Relative weights mode (no prior seconds, e.g. ML epochs)
-            double relScale;
+            // Relative weights mode (ML epochs / equal weights)
             if (_completedRatios.Count == 0)
             {
-                relScale = curRatio;
+                if (mutateScale)
+                    _lastScale = curRatio;
+                futureEta = pRem * curRatio;
+                return;
+            }
+
+            int startK = (_completedRatios.Count >= 2 && _completedRatios[0] > WarmupRatio * _completedRatios[1]) ? 1 : 0;
+            int effLen = _completedRatios.Count - startK;
+
+            double emaR = _completedRatios[startK];
+            for (int j = startK + 1; j < _completedRatios.Count; j++)
+                emaR = (1.0 - EmaAlpha) * emaR + EmaAlpha * _completedRatios[j];
+
+            double baseR;
+            if (_completedRatios.Count == 1
+                && curFrac > WarmupLiveFrac
+                && _completedRatios[0] > WarmupRatio * curRatio)
+            {
+                double wB = Math.Min(WarmupLiveCap, curFrac * WarmupLiveMult);
+                baseR = (1.0 - wB) * emaR + wB * curRatio;
+            }
+            else if (curFrac > WeightCurFrac)
+            {
+                double wB = WeightCurMult * curFrac;
+                baseR = (1.0 - wB) * emaR + wB * curRatio;
             }
             else
             {
-                double emaR = _completedRatios[0];
-                for (int j = 1; j < _completedRatios.Count; j++)
-                {
-                    double r = _completedRatios[j];
-                    if (j == 1 && _completedRatios[0] > WarmupRatio * r)
-                        emaR = r;
-                    else
-                        emaR = (1.0 - EmaAlpha) * emaR + EmaAlpha * r;
-                }
+                baseR = emaR;
+            }
 
-                if (_completedRatios.Count == 1
-                    && curFrac > WarmupLiveFrac
-                    && _completedRatios[0] > WarmupRatio * curRatio)
+            // Shrunken linear drift for thermal throttling in ML epochs
+            double bEff = 0.0;
+            if (effLen >= 3)
+            {
+                double xSum = 0.0;
+                double ySum = 0.0;
+                for (int j = startK; j < _completedRatios.Count; j++)
                 {
-                    double wCur = Math.Min(WarmupLiveCap, curFrac * WarmupLiveMult);
-                    relScale = (1.0 - wCur) * emaR + wCur * curRatio;
+                    xSum += _completedIndices[j];
+                    ySum += _completedLogRatios[j];
                 }
-                else if (curFrac > WeightCurFrac)
+                double xm = xSum / effLen;
+                double ym = ySum / effLen;
+                double sxx = 0.0;
+                for (int j = startK; j < _completedRatios.Count; j++)
                 {
-                    double wCur = WeightCurMult * curFrac;
-                    relScale = (1.0 - wCur) * emaR + wCur * curRatio;
+                    double dx = _completedIndices[j] - xm;
+                    sxx += dx * dx;
                 }
-                else
+                if (sxx > 0.5)
                 {
-                    relScale = emaR;
+                    double sxy = 0.0;
+                    for (int j = startK; j < _completedRatios.Count; j++)
+                        sxy += (_completedIndices[j] - xm) * (_completedLogRatios[j] - ym);
+                    double bHat = sxy / sxx;
+                    double sse = 0.0;
+                    for (int j = startK; j < _completedRatios.Count; j++)
+                    {
+                        double resid = _completedLogRatios[j] - (ym + bHat * (_completedIndices[j] - xm));
+                        sse += resid * resid;
+                    }
+                    double s2 = sse / Math.Max(effLen - 2, 1);
+                    double seB = Math.Sqrt(Math.Max(s2 / sxx, 1e-8));
+                    double tStat = Math.Abs(bHat) / Math.Max(seB, 1e-3);
+                    double shrink = Math.Max(0.0, 1.0 - DriftShrinkC / Math.Max(tStat * tStat, 1e-6));
+                    bEff = Clamp(bHat * shrink, DriftMin, DriftMax);
                 }
             }
-            return remPriors * relScale;
+
+            if (mutateScale)
+                _lastScale = baseR;
+
+            if (Math.Abs(bEff) > 1e-4)
+            {
+                double sumFut = 0.0;
+                for (int i = 0; i < remList.Count; i++)
+                {
+                    int stepI = i + 1;
+                    sumFut += remList[i] * baseR * Math.Exp(bEff * Math.Min(stepI, 10));
+                }
+                futureEta = sumFut;
+            }
+            else
+            {
+                futureEta = pRem * baseR;
+            }
         }
 
         /// <summary>Update active stage progress and return total pipeline ETA in seconds.</summary>
@@ -366,13 +507,16 @@ namespace SmartEta
             _lastT = t;
 
             double? curRem = _activeEta.Update(completed, t);
+            _activeTotalTicks++;
+            if (_activeEta.IsStalled)
+                _activeStalledTicks++;
             if (!curRem.HasValue)
                 return _dispEta;
 
             double curEl = Math.Max(t - _activeStartT, 0.0);
             double curFrac = _activeEta.Progress;
-            double futureEta = ComputeFutureEta(curEl, curFrac, curRem.Value);
-            double rawEta = curRem.Value + futureEta;
+            ComputeStageAndFuture(curEl, curFrac, curRem.Value, mutateScale: true, out double curRemEff, out double futureEta);
+            double rawEta = curRemEff + futureEta;
 
             if (_smoothness > 0.0 && _dispEta.HasValue && dt > 0.0)
             {
@@ -410,7 +554,8 @@ namespace SmartEta
                 return _dispEta;
             double curEl = Math.Max(t - _activeStartT, 0.0);
             double curFrac = _activeEta.Progress;
-            return curRem.Value + ComputeFutureEta(curEl, curFrac, curRem.Value);
+            ComputeStageAndFuture(curEl, curFrac, curRem.Value, mutateScale: false, out double curRemEff, out double futureEta);
+            return curRemEff + futureEta;
         }
 
         /// <summary>Format current total pipeline ETA using the standard smart-eta formatter.</summary>

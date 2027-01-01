@@ -27,7 +27,7 @@ const EPS: f64 = 1e-9;
 const MAX_FORMATTABLE_SECS: f64 = 9_007_199_254_740_992.0; // 2^53 (~285M years, exact f64 integer range)
 const BYTE_SUFFIXES: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
 
-// Empirically tuned constants (exact 1:1 parity with Python & TypeScript SmartETA v0.1.0)
+// Empirically tuned constants (exact 1:1 parity with Python & TypeScript SmartETA v1.3.0)
 const TAU_FAST: f64 = 0.8093;
 const TAU_MID: f64 = 21.8106;
 const TAU_SLOW: f64 = 45.0;
@@ -47,6 +47,31 @@ const STALL_ALPHA: f64 = 3.0545;
 const STALL_BETA: f64 = 2.1296;
 const STALL_DUTY_WEIGHT: f64 = 0.2832;
 const JENSEN_BOOST: f64 = 0.0384;
+const UNC_Q_UP_INIT: f64 = 1.282 * 1.25;
+const UNC_Q_LO_INIT: f64 = 1.282 * 2.00;
+const UNC_ACI_GAMMA_S: f64 = 0.12;
+const UNC_ACI_GAMMA_M: f64 = 0.15;
+
+fn ou_phi(x: f64) -> f64 {
+    if x < 1e-3 {
+        return 1.0 - 0.5 * x + (x * x) / 6.0;
+    }
+    if x > 40.0 {
+        return 1.0 / x;
+    }
+    (1.0 - (-x).exp()) / x
+}
+
+fn ou_g(x: f64) -> f64 {
+    if x < 0.02 {
+        return (2.0 / 3.0) * x - 0.5 * x * x + (7.0 / 30.0) * x * x * x;
+    }
+    if x > 35.0 {
+        return (2.0 * x - 3.0) / (x * x);
+    }
+    let ex = (-x).exp();
+    (2.0 * x - 3.0 + 4.0 * ex - ex * ex) / (x * x)
+}
 
 /// Validation and runtime errors returned by `SmartEta`, `MultiFactorEta`, and `StageEta`.
 #[non_exhaustive]
@@ -173,6 +198,8 @@ pub struct EtaSnapshot {
     pub is_stalled: bool,
     pub is_finished: bool,
     pub eta_formatted: String,
+    pub eta_p10: Option<f64>,
+    pub eta_p90: Option<f64>,
 }
 
 /// Format a remaining-time duration (seconds) into a human-readable string
@@ -204,6 +231,21 @@ pub fn format_eta(seconds: Option<f64>) -> String {
     let days = hrs / 24;
     let rem_h = hrs % 24;
     format!("{days}d {rem_h:02}h")
+}
+
+/// Format calibrated ETA bounds into a concise range string (e.g. `"1m 15s - 2m 10s"`).
+#[must_use]
+pub fn format_eta_range(low: Option<f64>, high: Option<f64>) -> String {
+    let (lo, hi) = match (low, high) {
+        (Some(l), Some(h)) if l.is_finite() && h.is_finite() => (l, h),
+        _ => return "--:--".to_string(),
+    };
+    let s_lo = format_eta(Some(lo));
+    let s_hi = format_eta(Some(hi));
+    if s_lo == s_hi {
+        return s_lo;
+    }
+    format!("{s_lo} - {s_hi}")
 }
 
 /// Format a throughput speed (e.g. `42.5 MB/s` for `"B"` or `120.0 items/s`).
@@ -284,6 +326,28 @@ pub struct SmartEta {
     low_flow_t0: f64,
     low_flow_v_ema: f64,
     low_flow_v_var: f64,
+
+    eta_p10: Option<f64>,
+    eta_p90: Option<f64>,
+    unc_b_dc: f64,
+    unc_b_dt: f64,
+    unc_mu_x: f64,
+    unc_prev_xb: f64,
+    unc_has_xb: bool,
+    unc_sig_x2: f64,
+    unc_sig_diff2: f64,
+    unc_n_b: f64,
+    unc_theta: f64,
+    unc_q_up: f64,
+    unc_q_lo: f64,
+    unc_slot_s_t: Option<f64>,
+    unc_slot_s_c: f64,
+    unc_slot_s_v: f64,
+    unc_slot_s_sig: f64,
+    unc_slot_m_t: Option<f64>,
+    unc_slot_m_c: f64,
+    unc_slot_m_v: f64,
+    unc_slot_m_sig: f64,
 }
 
 impl SmartEta {
@@ -356,6 +420,27 @@ impl SmartEta {
             low_flow_t0: 0.0,
             low_flow_v_ema: 0.0,
             low_flow_v_var: 0.0,
+            eta_p10: None,
+            eta_p90: None,
+            unc_b_dc: 0.0,
+            unc_b_dt: 0.0,
+            unc_mu_x: 0.0,
+            unc_prev_xb: 0.0,
+            unc_has_xb: false,
+            unc_sig_x2: 0.12,
+            unc_sig_diff2: 0.015,
+            unc_n_b: 0.0,
+            unc_theta: 0.05,
+            unc_q_up: UNC_Q_UP_INIT,
+            unc_q_lo: UNC_Q_LO_INIT,
+            unc_slot_s_t: None,
+            unc_slot_s_c: 0.0,
+            unc_slot_s_v: 0.0,
+            unc_slot_s_sig: 0.06,
+            unc_slot_m_t: None,
+            unc_slot_m_c: 0.0,
+            unc_slot_m_v: 0.0,
+            unc_slot_m_sig: 0.06,
         };
         est.try_reset_with_initial(Some(total), options.start_time, options.initial)?;
         Ok(est)
@@ -456,6 +541,28 @@ impl SmartEta {
         self.elapsed = 0.0;
         self.estimated_speed = None;
         self.eta_seconds = init_eta;
+        self.eta_p10 = init_eta;
+        self.eta_p90 = init_eta;
+
+        self.unc_b_dc = 0.0;
+        self.unc_b_dt = 0.0;
+        self.unc_mu_x = 0.0;
+        self.unc_prev_xb = 0.0;
+        self.unc_has_xb = false;
+        self.unc_sig_x2 = 0.12;
+        self.unc_sig_diff2 = 0.015;
+        self.unc_n_b = 0.0;
+        self.unc_theta = 0.05;
+        self.unc_q_up = UNC_Q_UP_INIT;
+        self.unc_q_lo = UNC_Q_LO_INIT;
+        self.unc_slot_s_t = None;
+        self.unc_slot_s_c = 0.0;
+        self.unc_slot_s_v = 0.0;
+        self.unc_slot_s_sig = 0.06;
+        self.unc_slot_m_t = None;
+        self.unc_slot_m_c = 0.0;
+        self.unc_slot_m_v = 0.0;
+        self.unc_slot_m_sig = 0.06;
         Ok(())
     }
 
@@ -472,6 +579,8 @@ impl SmartEta {
             self.base_eta = Some(0.0);
             self.smooth_t_end = Some(self.last_t);
             self.eta_seconds = Some(0.0);
+            self.eta_p10 = Some(0.0);
+            self.eta_p90 = Some(0.0);
             return Ok(Some(0.0));
         }
 
@@ -482,6 +591,7 @@ impl SmartEta {
                     self.base_eta = Some(eta);
                     self.smooth_t_end = Some(self.last_t + eta);
                     self.eta_seconds = Some(eta);
+                    self.compute_uncertainty_bounds(eta);
                     return Ok(Some(eta));
                 }
             }
@@ -523,6 +633,12 @@ impl SmartEta {
         self.low_flow_t0 += pause_dur;
         if let Some(end) = self.smooth_t_end {
             self.smooth_t_end = Some(end + pause_dur);
+        }
+        if let Some(st) = self.unc_slot_s_t {
+            self.unc_slot_s_t = Some(st + pause_dur);
+        }
+        if let Some(mt) = self.unc_slot_m_t {
+            self.unc_slot_m_t = Some(mt + pause_dur);
         }
         self.paused_at = None;
     }
@@ -602,6 +718,36 @@ impl SmartEta {
     #[inline]
     pub fn eta_seconds(&self) -> Option<f64> {
         self.eta_seconds
+    }
+
+    /// Lower calibrated 10th-percentile ETA bound in seconds, if available.
+    #[must_use]
+    #[inline]
+    pub fn eta_p10(&self) -> Option<f64> {
+        self.eta_p10
+    }
+
+    /// Upper calibrated 90th-percentile ETA bound in seconds, if available.
+    #[must_use]
+    #[inline]
+    pub fn eta_p90(&self) -> Option<f64> {
+        self.eta_p90
+    }
+
+    /// Return calibrated `(eta_p10, eta_p90)` uncertainty interval in seconds, or `None`.
+    #[must_use]
+    #[inline]
+    pub fn eta_bounds(&self) -> Option<(f64, f64)> {
+        match (self.eta_p10, self.eta_p90) {
+            (Some(lo), Some(hi)) => Some((lo, hi)),
+            _ => None,
+        }
+    }
+
+    /// Format calibrated `(eta_p10, eta_p90)` interval (e.g. `"1m 15s - 2m 10s"`).
+    #[must_use]
+    pub fn format_eta_range(&self) -> String {
+        format_eta_range(self.eta_p10, self.eta_p90)
     }
 
     /// Current ETA as a [`std::time::Duration`], if available and representable.
@@ -707,6 +853,8 @@ impl SmartEta {
             self.smooth_t_end = Some(self.last_t);
             self.base_eta = Some(0.0);
             self.eta_seconds = Some(0.0);
+            self.eta_p10 = Some(0.0);
+            self.eta_p90 = Some(0.0);
             return Some(0.0);
         }
 
@@ -869,6 +1017,8 @@ impl SmartEta {
             self.smooth_t_end = None;
             self.base_eta = None;
             self.eta_seconds = None;
+            self.eta_p10 = None;
+            self.eta_p90 = None;
             return None;
         }
 
@@ -948,6 +1098,8 @@ impl SmartEta {
                 self.smooth_t_end = None;
                 self.base_eta = None;
                 self.eta_seconds = None;
+                self.eta_p10 = None;
+                self.eta_p90 = None;
                 self.estimated_speed = None;
                 return None;
             }
@@ -959,13 +1111,144 @@ impl SmartEta {
             self.smooth_t_end = None;
             self.base_eta = None;
             self.eta_seconds = None;
+            self.eta_p10 = None;
+            self.eta_p90 = None;
             return None;
         }
 
         let eta_out = self.apply_display_smoothing(raw_eta, timestamp, dt);
         self.base_eta = Some(eta_out);
         self.eta_seconds = Some(eta_out);
+        self.update_uncertainty(timestamp, c, dc, dt, remaining, eta_out);
         Some(eta_out)
+    }
+
+    fn compute_uncertainty_bounds(&mut self, eta_val: f64) -> f64 {
+        let el = if self.elapsed > 0.5 { self.elapsed } else { 0.5 };
+        let h_val = if eta_val > 0.5 { eta_val } else { 0.5 };
+        let sig_cap = self.unc_sig_x2.clamp(0.02, 2.0);
+        let x_h = self.unc_theta * h_val;
+        let var_path = sig_cap * ou_g(x_h);
+        let phi_h = ou_phi(x_h);
+        let var_mean =
+            (1.0 - phi_h).powi(2) * (2.0 * sig_cap / (self.unc_theta * el + 1.5));
+        let var_early = 0.08 * (-el / 12.0).exp();
+        let sig_eta = (var_path + var_mean + var_early).max(0.0025).sqrt();
+
+        if self.is_stalled {
+            let st_d = self.stall_dur;
+            let lomax_p10_mult = (1.0_f64 - 0.10).powf(-1.0 / STALL_BETA) - 1.0;
+            let lomax_p90_mult = (1.0_f64 - 0.90).powf(-1.0 / STALL_BETA) - 1.0;
+            let st_p10 = (STALL_ALPHA + st_d) * lomax_p10_mult;
+            let st_p90 = (STALL_ALPHA + st_d) * lomax_p90_mult;
+            let rem_stall = (STALL_ALPHA + st_d) / (STALL_BETA - 1.0).max(0.25);
+            let base_tr = (eta_val - rem_stall).max(0.0);
+            self.eta_p10 = Some(base_tr * (-self.unc_q_lo * sig_eta).exp() + st_p10);
+            self.eta_p90 = Some(base_tr * (self.unc_q_up * sig_eta).exp() + st_p90);
+        } else {
+            self.eta_p10 = Some(eta_val * (-self.unc_q_lo * sig_eta).exp());
+            self.eta_p90 = Some(
+                (eta_val * (self.unc_q_up * sig_eta).exp()).min(5.0 * eta_val + 60.0),
+            );
+        }
+        sig_eta
+    }
+
+    fn update_uncertainty(
+        &mut self,
+        t: f64,
+        c: f64,
+        dc: f64,
+        dt: f64,
+        remaining: f64,
+        eta_out: f64,
+    ) {
+        if dt > 0.0 && dc > 0.0 && !self.is_stalled {
+            self.unc_b_dc += dc;
+            self.unc_b_dt += dt;
+            if self.unc_b_dt >= 1.0 {
+                let vb = self.unc_b_dc / self.unc_b_dt;
+                let xb = vb.max(EPS).ln();
+                let a_mu = 1.0 - (-self.unc_b_dt / 60.0).exp();
+                if !self.unc_has_xb {
+                    self.unc_mu_x = xb;
+                    self.unc_has_xb = true;
+                } else {
+                    let dx = xb - self.unc_mu_x;
+                    self.unc_mu_x += a_mu * dx;
+                    self.unc_sig_x2 =
+                        (1.0 - a_mu) * self.unc_sig_x2 + a_mu * (dx * dx).min(4.0);
+                    let ddx = xb - self.unc_prev_xb;
+                    self.unc_sig_diff2 = (1.0 - a_mu) * self.unc_sig_diff2
+                        + a_mu * ((ddx * ddx) / self.unc_b_dt).min(6.0);
+                    self.unc_n_b += 1.0;
+                    let th_raw = self.unc_sig_diff2 / (2.0 * self.unc_sig_x2.max(0.02));
+                    self.unc_theta = ((self.unc_n_b * th_raw + 8.0 * 0.05)
+                        / (self.unc_n_b + 8.0))
+                        .clamp(0.004, 0.80);
+                }
+                self.unc_prev_xb = xb;
+                self.unc_b_dc = 0.0;
+                self.unc_b_dt = 0.0;
+            }
+        }
+
+        let sig_eta = self.compute_uncertainty_bounds(eta_out);
+        let v_pred = (remaining / eta_out.max(1e-6)).max(EPS);
+        let sig_slot = sig_eta.max(0.06);
+
+        // 2-slot O(1) Adaptive Conformal Inference (3s & 15s)
+        match self.unc_slot_s_t {
+            None => {
+                self.unc_slot_s_t = Some(t);
+                self.unc_slot_s_c = c;
+                self.unc_slot_s_v = v_pred;
+                self.unc_slot_s_sig = sig_slot;
+            }
+            Some(slot_t) if t - slot_t >= 3.0 => {
+                let v_real = (c - self.unc_slot_s_c) / (t - slot_t);
+                if v_real > EPS {
+                    let z_s = (self.unc_slot_s_v / v_real).ln() / self.unc_slot_s_sig;
+                    let miss_up = if z_s > self.unc_q_up { 1.0 } else { 0.0 };
+                    let miss_lo = if -z_s > self.unc_q_lo { 1.0 } else { 0.0 };
+                    self.unc_q_up = (self.unc_q_up + UNC_ACI_GAMMA_S * (miss_up - 0.10))
+                        .clamp(0.70, 3.8);
+                    self.unc_q_lo = (self.unc_q_lo + UNC_ACI_GAMMA_S * (miss_lo - 0.10))
+                        .clamp(0.70, 3.8);
+                }
+                self.unc_slot_s_t = Some(t);
+                self.unc_slot_s_c = c;
+                self.unc_slot_s_v = v_pred;
+                self.unc_slot_s_sig = sig_slot;
+            }
+            Some(_) => {}
+        }
+
+        match self.unc_slot_m_t {
+            None => {
+                self.unc_slot_m_t = Some(t);
+                self.unc_slot_m_c = c;
+                self.unc_slot_m_v = v_pred;
+                self.unc_slot_m_sig = sig_slot;
+            }
+            Some(slot_t) if t - slot_t >= 15.0 => {
+                let v_real = (c - self.unc_slot_m_c) / (t - slot_t);
+                if v_real > EPS {
+                    let z_m = (self.unc_slot_m_v / v_real).ln() / self.unc_slot_m_sig;
+                    let miss_up = if z_m > self.unc_q_up { 1.0 } else { 0.0 };
+                    let miss_lo = if -z_m > self.unc_q_lo { 1.0 } else { 0.0 };
+                    self.unc_q_up = (self.unc_q_up + UNC_ACI_GAMMA_M * (miss_up - 0.10))
+                        .clamp(0.70, 3.8);
+                    self.unc_q_lo = (self.unc_q_lo + UNC_ACI_GAMMA_M * (miss_lo - 0.10))
+                        .clamp(0.70, 3.8);
+                }
+                self.unc_slot_m_t = Some(t);
+                self.unc_slot_m_c = c;
+                self.unc_slot_m_v = v_pred;
+                self.unc_slot_m_sig = sig_slot;
+            }
+            Some(_) => {}
+        }
     }
 
     /// Return an immutable snapshot of all current progress & ETA metrics.
@@ -982,6 +1265,8 @@ impl SmartEta {
             is_stalled: self.is_stalled,
             is_finished: self.is_finished(),
             eta_formatted: self.format_eta(),
+            eta_p10: self.eta_p10,
+            eta_p90: self.eta_p90,
         }
     }
 

@@ -5,35 +5,40 @@ import java.util.Locale;
 
 /**
  * Zero-dependency ETA estimator for multi-stage pipelines and ML epochs
- * (Consistency-Gated Empirical Bayes).
+ * (Pure James-Stein + Fenton-Wilkinson).
  *
  * <p>Combines per-stage {@link SmartEta} (handling stalls, bursts, and speed drops
- * inside the active stage) with consistency-gated Empirical Bayes scaling for future stages:
+ * inside the active stage) with:
  * <ul>
- *   <li>When priors are estimated seconds ({@code priorsAreSeconds = true}), scales future
- *       stages by the observed hardware speed factor when completed stages agree, and
- *       automatically shrinks back toward stage priors when stages have uncorrelated
- *       bottlenecks.</li>
- *   <li>When priors are relative weights ({@code priorsAreSeconds = false}, e.g. ML epochs),
- *       detects slow stage-0 JIT/cache warmup (&gt;1.5x slower than stage 1) and adapts via
- *       recency-weighted EMA.</li>
+ *   <li>When priors are estimated seconds ({@code priorsAreSeconds = true}): Pure
+ *       James-Stein SNR Empirical Bayes shrinkage, Fenton-Wilkinson multi-stage sum
+ *       correction, stall-discounted stage reliability weights, and smooth cold-start
+ *       boundary prior.</li>
+ *   <li>When priors are relative weights ({@code priorsAreSeconds = false}, e.g. ML
+ *       epochs): stage-0 JIT/cache warmup detection (&gt;1.5x slower than stage 1),
+ *       recency-weighted EMA, and shrunken linear drift tracking for thermal throttling.</li>
  * </ul>
  *
  * <p>Java 8+ and Android API 21+ safe (no {@code java.time} dependency).
  *
- * <p><strong>Thread safety:</strong> A single {@code StageEta} instance is not thread-safe.
- * Synchronize concurrent access externally if shared across threads.
+ * <p><strong>Thread safety:</strong> A single {@code StageEta} instance is not
+ * thread-safe. Synchronize concurrent access externally if shared across threads.
  */
 public final class StageEta {
 
     // Core tuned constants (exact 1:1 parity across all language ports).
     private static final double MIN_RATIO = 1e-4;
-    private static final double CUR_STAGE_FRAC_SEC = 0.12;
-    private static final double CUR_STAGE_WEIGHT_MULT = 1.15;
-    private static final double MULTI_KAPPA_BASE = 0.12;
-    private static final double MULTI_KAPPA_VAR_MULT = 3.5;
-    private static final double SINGLE_KAPPA_BASE = 0.45;
-    private static final double SINGLE_KAPPA_LOG_MULT = 0.35;
+    private static final double COLD_PRIOR_FRAC = 0.20;
+    private static final double COLD_PRIOR_TAU = 0.05;
+    private static final double CUR_WEIGHT_HALF = 0.08;
+    private static final double MIN_STALL_WEIGHT = 0.25;
+    private static final double SEC_CUR_FRAC = 0.06;
+    private static final double SEC_WARMUP_RATIO = 1.6;
+    private static final double SEC_WARMUP_WEIGHT = 0.20;
+    private static final double SINGLE_SIGMA_BASE = 0.50;
+    private static final double SINGLE_SIGMA_LOG_MULT = 0.40;
+    private static final double FW_SCALE = 0.40;
+    private static final double FW_SIG_CAP = 0.60;
     private static final double WARMUP_RATIO = 1.5;
     private static final double EMA_ALPHA = 0.45;
     private static final double WARMUP_LIVE_FRAC = 0.25;
@@ -41,6 +46,9 @@ public final class StageEta {
     private static final double WARMUP_LIVE_CAP = 0.85;
     private static final double WEIGHT_CUR_FRAC = 0.20;
     private static final double WEIGHT_CUR_MULT = 0.30;
+    private static final double DRIFT_SHRINK_C = 2.5;
+    private static final double DRIFT_MIN = -0.04;
+    private static final double DRIFT_MAX = 0.05;
 
     /** Optional configuration for {@link StageEta}. */
     public static final class Options {
@@ -81,10 +89,16 @@ public final class StageEta {
     private int activeIdx = -1;
     private SmartEta activeEta;
     private double activeStartT;
+    private int activeStalledTicks;
+    private int activeTotalTicks;
     private final boolean[] stageCompleted;
     private final Double[] stageDurations;
     private final double[] completedRatios;
+    private final double[] completedLogRatios;
+    private final double[] completedWeights;
+    private final int[] completedIndices;
     private int completedRatioCount;
+    private double lastScale = 1.0;
     private double dispEta = Double.NaN;
     private double lastT;
     private double pausedAt = Double.NaN;
@@ -128,7 +142,11 @@ public final class StageEta {
         this.stageCompleted = new boolean[m];
         this.stageDurations = new Double[m];
         this.completedRatios = new double[m];
+        this.completedLogRatios = new double[m];
+        this.completedWeights = new double[m];
+        this.completedIndices = new int[m];
         this.completedRatioCount = 0;
+        this.lastScale = 1.0;
         this.lastT = st != null ? st : Double.NaN;
     }
 
@@ -201,11 +219,19 @@ public final class StageEta {
             stageCompleted[idx] = true;
             stageDurations[idx] = dur;
             if (dur > 0.0) {
-                completedRatios[completedRatioCount++] = dur / priors[idx];
+                double rDone = dur / priors[idx];
+                double rho = 1.0 - ((double) activeStalledTicks / Math.max(activeTotalTicks, 1));
+                int pos = completedRatioCount++;
+                completedRatios[pos] = rDone;
+                completedLogRatios[pos] = Math.log(Math.max(rDone, MIN_RATIO));
+                completedWeights[pos] = Math.max(MIN_STALL_WEIGHT, rho * rho);
+                completedIndices[pos] = idx;
             }
         }
         activeEta = null;
         activeIdx = -1;
+        activeStalledTicks = 0;
+        activeTotalTicks = 0;
         lastT = t;
         if (isDone()) {
             dispEta = 0.0;
@@ -240,6 +266,8 @@ public final class StageEta {
         }
         activeIdx = index;
         activeStartT = t;
+        activeStalledTicks = 0;
+        activeTotalTicks = 0;
         activeEta = nextEta;
         lastT = t;
     }
@@ -252,93 +280,190 @@ public final class StageEta {
         activeEta.setTotal(total);
     }
 
-    private double computeFutureEta(double curEl, double curFrac, double curRem) {
-        double remPriors = 0.0;
-        for (int j = 0; j < m; j++) {
-            if (j != activeIdx && !stageCompleted[j]) {
-                remPriors += priors[j];
-            }
-        }
-        if (remPriors <= 0.0) {
-            return 0.0;
+    private double computeTotalEta(double curEl, double curFrac, double curRem, boolean mutateScale) {
+        double curP = priors[activeIdx];
+
+        // Cold-start prior ONLY when priorsAreSeconds = true
+        double curRemEff;
+        if (priorsAreSeconds && curFrac < COLD_PRIOR_FRAC) {
+            double priorCurRem = Math.max(curP * lastScale - curEl, 0.0);
+            double lamCold = Math.exp(-curFrac / COLD_PRIOR_TAU);
+            curRemEff = (1.0 - lamCold) * curRem + lamCold * priorCurRem;
+        } else {
+            curRemEff = curRem;
         }
 
-        double curP = priors[activeIdx];
-        double curRatio = (curEl + curRem) / curP;
+        double[] remList = new double[m];
+        int remCount = 0;
+        double pRem = 0.0;
+        for (int j = 0; j < m; j++) {
+            if (j != activeIdx && !stageCompleted[j]) {
+                remList[remCount++] = priors[j];
+                pRem += priors[j];
+            }
+        }
+        if (pRem <= 0.0) {
+            return curRemEff;
+        }
+
+        double curRatio = Math.max((curEl + curRemEff) / curP, MIN_RATIO);
+        double curRho = 1.0 - ((double) activeStalledTicks / Math.max(activeTotalTicks, 1));
+        double wCurBase = (curFrac * curFrac) / (curFrac * curFrac + CUR_WEIGHT_HALF);
+        double wCur = wCurBase * Math.max(MIN_STALL_WEIGHT, curRho * curRho);
 
         if (priorsAreSeconds) {
             int n = completedRatioCount;
-            boolean includeCur = curFrac > CUR_STAGE_FRAC_SEC;
+            boolean includeCur = curFrac > SEC_CUR_FRAC;
             int totalN = n + (includeCur ? 1 : 0);
+            double[] ys = new double[totalN];
+            double[] ws = new double[totalN];
+            for (int j = 0; j < n; j++) {
+                ys[j] = completedLogRatios[j];
+                ws[j] = completedWeights[j];
+            }
+            if (n >= 2 && completedRatios[0] > SEC_WARMUP_RATIO * completedRatios[1]) {
+                ws[0] = Math.min(ws[0], SEC_WARMUP_WEIGHT);
+            }
+            if (includeCur) {
+                ys[n] = Math.log(curRatio);
+                ws[n] = wCur;
+            }
+
+            double wSum = 0.0;
+            for (int j = 0; j < totalN; j++) {
+                wSum += ws[j];
+            }
+
             double scale;
-            if (totalN == 0) {
+            if (wSum <= 1e-6) {
                 scale = 1.0;
             } else {
-                double[] logVals = new double[totalN];
-                double[] weights = new double[totalN];
-                double wTot = 0.0;
-                double wLogSum = 0.0;
-                for (int j = 0; j < n; j++) {
-                    double lv = Math.log(Math.max(completedRatios[j], MIN_RATIO));
-                    logVals[j] = lv;
-                    weights[j] = 1.0;
-                    wTot += 1.0;
-                    wLogSum += lv;
+                double wySum = 0.0;
+                double wSq = 0.0;
+                for (int j = 0; j < totalN; j++) {
+                    wySum += ws[j] * ys[j];
+                    wSq += ws[j] * ws[j];
                 }
-                if (includeCur) {
-                    double lv = Math.log(Math.max(curRatio, MIN_RATIO));
-                    double w = Math.min(1.0, curFrac * CUR_STAGE_WEIGHT_MULT);
-                    logVals[n] = lv;
-                    weights[n] = w;
-                    wTot += w;
-                    wLogSum += w * lv;
-                }
-                double logMean = wLogSum / wTot;
-                double effKappa;
-                if (totalN >= 2) {
+                double yBar = wySum / wSum;
+                double nEff = (wSum * wSum) / Math.max(wSq, 1e-9);
+                double sY2;
+                double sigmaBar2;
+                if (nEff >= 1.5 && totalN >= 2) {
+                    double denom = Math.max(wSum - wSq / wSum, 0.5);
                     double varSum = 0.0;
                     for (int j = 0; j < totalN; j++) {
-                        double diff = logVals[j] - logMean;
-                        varSum += weights[j] * diff * diff;
+                        double diff = ys[j] - yBar;
+                        varSum += ws[j] * diff * diff;
                     }
-                    double var = varSum / wTot;
-                    effKappa = MULTI_KAPPA_BASE + MULTI_KAPPA_VAR_MULT * var;
+                    sY2 = varSum / denom;
+                    sigmaBar2 = sY2 / wSum;
                 } else {
-                    effKappa = SINGLE_KAPPA_BASE + SINGLE_KAPPA_LOG_MULT * Math.abs(logMean);
+                    sY2 = 0.15;
+                    sigmaBar2 = SINGLE_SIGMA_BASE + SINGLE_SIGMA_LOG_MULT * Math.abs(yBar);
                 }
-                scale = Math.exp((wTot * logMean) / (wTot + effKappa));
+
+                double tau2 = Math.max(0.0, yBar * yBar - sigmaBar2);
+                double muEb = (tau2 + sigmaBar2) > 1e-9 ? (tau2 / (tau2 + sigmaBar2)) * yBar : 0.0;
+
+                double deltaFw = 0.0;
+                if (remCount >= 2 && sY2 > 1e-4 && nEff >= 1.5) {
+                    double remSq = 0.0;
+                    for (int j = 0; j < remCount; j++) {
+                        remSq += remList[j] * remList[j];
+                    }
+                    double hRem = remSq / (pRem * pRem);
+                    double sigCap = Math.min(sY2, FW_SIG_CAP);
+                    deltaFw = FW_SCALE * (0.5 * sigCap - 0.5 * Math.log(1.0 + hRem * (Math.exp(sigCap) - 1.0)));
+                }
+                scale = Math.exp(muEb + deltaFw);
             }
-            return remPriors * scale;
+
+            if (mutateScale) {
+                lastScale = scale;
+            }
+            return curRemEff + pRem * scale;
         }
 
-        // Relative weights mode (no prior seconds, e.g. ML epochs).
-        double scale;
+        // Relative weights mode (ML epochs / equal weights)
         if (completedRatioCount == 0) {
-            scale = curRatio;
-        } else {
-            double emaR = completedRatios[0];
-            for (int j = 1; j < completedRatioCount; j++) {
-                double r = completedRatios[j];
-                if (j == 1 && completedRatios[0] > WARMUP_RATIO * r) {
-                    emaR = r;
-                } else {
-                    emaR = (1.0 - EMA_ALPHA) * emaR + EMA_ALPHA * r;
-                }
+            double scale = curRatio;
+            if (mutateScale) {
+                lastScale = scale;
             }
+            return curRemEff + pRem * scale;
+        }
 
-            if (completedRatioCount == 1
-                    && curFrac > WARMUP_LIVE_FRAC
-                    && completedRatios[0] > WARMUP_RATIO * curRatio) {
-                double wCur = Math.min(WARMUP_LIVE_CAP, curFrac * WARMUP_LIVE_MULT);
-                scale = (1.0 - wCur) * emaR + wCur * curRatio;
-            } else if (curFrac > WEIGHT_CUR_FRAC) {
-                double wCur = WEIGHT_CUR_MULT * curFrac;
-                scale = (1.0 - wCur) * emaR + wCur * curRatio;
-            } else {
-                scale = emaR;
+        int startK = (completedRatioCount >= 2 && completedRatios[0] > WARMUP_RATIO * completedRatios[1]) ? 1 : 0;
+        int nEffY = completedRatioCount - startK;
+
+        double emaR = completedRatios[startK];
+        for (int j = startK + 1; j < completedRatioCount; j++) {
+            emaR = (1.0 - EMA_ALPHA) * emaR + EMA_ALPHA * completedRatios[j];
+        }
+
+        double baseR;
+        if (completedRatioCount == 1
+                && curFrac > WARMUP_LIVE_FRAC
+                && completedRatios[0] > WARMUP_RATIO * curRatio) {
+            double wB = Math.min(WARMUP_LIVE_CAP, curFrac * WARMUP_LIVE_MULT);
+            baseR = (1.0 - wB) * emaR + wB * curRatio;
+        } else if (curFrac > WEIGHT_CUR_FRAC) {
+            double wB = WEIGHT_CUR_MULT * curFrac;
+            baseR = (1.0 - wB) * emaR + wB * curRatio;
+        } else {
+            baseR = emaR;
+        }
+
+        // Shrunken linear drift for thermal throttling in ML epochs
+        double bEff = 0.0;
+        if (nEffY >= 3) {
+            double sumX = 0.0;
+            double sumY = 0.0;
+            for (int j = startK; j < completedRatioCount; j++) {
+                sumX += completedIndices[j];
+                sumY += completedLogRatios[j];
+            }
+            double xm = sumX / nEffY;
+            double ym = sumY / nEffY;
+            double sxx = 0.0;
+            for (int j = startK; j < completedRatioCount; j++) {
+                double dx = completedIndices[j] - xm;
+                sxx += dx * dx;
+            }
+            if (sxx > 0.5) {
+                double sxy = 0.0;
+                for (int j = startK; j < completedRatioCount; j++) {
+                    sxy += (completedIndices[j] - xm) * (completedLogRatios[j] - ym);
+                }
+                double bHat = sxy / sxx;
+                double sse = 0.0;
+                for (int j = startK; j < completedRatioCount; j++) {
+                    double resid = completedLogRatios[j] - (ym + bHat * (completedIndices[j] - xm));
+                    sse += resid * resid;
+                }
+                double s2 = sse / Math.max(nEffY - 2, 1);
+                double seB = Math.sqrt(Math.max(s2 / sxx, 1e-8));
+                double tStat = Math.abs(bHat) / Math.max(seB, 1e-3);
+                double shrink = Math.max(0.0, 1.0 - DRIFT_SHRINK_C / Math.max(tStat * tStat, 1e-6));
+                bEff = Math.max(DRIFT_MIN, Math.min(DRIFT_MAX, bHat * shrink));
             }
         }
-        return remPriors * scale;
+
+        if (mutateScale) {
+            lastScale = baseR;
+        }
+
+        double futureEta;
+        if (Math.abs(bEff) > 1e-4) {
+            futureEta = 0.0;
+            for (int i = 0; i < remCount; i++) {
+                int stepI = i + 1;
+                futureEta += remList[i] * baseR * Math.exp(bEff * Math.min(stepI, 10));
+            }
+        } else {
+            futureEta = pRem * baseR;
+        }
+        return curRemEff + futureEta;
     }
 
     /** Update active stage progress using the internal monotonic clock. */
@@ -356,14 +481,17 @@ public final class StageEta {
         lastT = t;
 
         Double curRem = activeEta.update(completed, t);
+        activeTotalTicks++;
+        if (activeEta.isStalled()) {
+            activeStalledTicks++;
+        }
         if (curRem == null) {
             return getEtaSeconds();
         }
 
         double curEl = Math.max(t - activeStartT, 0.0);
         double curFrac = activeEta.getProgress();
-        double futureEta = computeFutureEta(curEl, curFrac, curRem);
-        double rawEta = curRem + futureEta;
+        double rawEta = computeTotalEta(curEl, curFrac, curRem, true);
 
         if (smoothness > 0.0 && !Double.isNaN(dispEta) && dt > 0.0) {
             double expected = Math.max(dispEta - dt, 0.0);
@@ -410,7 +538,7 @@ public final class StageEta {
         }
         double curEl = Math.max(t - activeStartT, 0.0);
         double curFrac = activeEta.getProgress();
-        return curRem + computeFutureEta(curEl, curFrac, curRem);
+        return computeTotalEta(curEl, curFrac, curRem, false);
     }
 
     /** Format current total pipeline ETA using the standard smart-eta formatter. */

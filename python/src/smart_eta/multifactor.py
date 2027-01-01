@@ -5,8 +5,12 @@ such as [bytes, files] (file copies, backups, archives) or [text_bytes,
 binary_bytes, media_bytes] (compression), where 1D byte-only estimators fail
 when the workload mix changes mid-flight.
 
-Algorithm: Streak-CUSUM Adaptive Exponentiated Gradient in O(K) time and memory
-with zero matrices, zero linear solvers, and built-in stall/regime-shift handling.
+Algorithm (v1.3.0): 2-Streak Student-t Log-Space EKF (Diagonal O(K), zero
+matrices, zero linear solvers). Parameterizes factor costs as alpha_j = exp(theta_j)
+so costs stay strictly positive without NNLS, uses exact Student-t redescending
+weights to suppress single-tick outliers (e.g. antivirus locks), and opens
+process noise via a 2-streak CUSUM gate on sustained speed shifts (e.g. USB
+RAM-cache cliffs or thermal throttling).
 """
 
 from __future__ import annotations
@@ -18,25 +22,31 @@ from typing import Sequence
 from smart_eta.estimator import format_eta as _format_eta
 
 # Core tuned constants (shared across all 8 language ports)
-_BASE_LR = 0.35
-_MAX_LR = 0.85
-_FRESH_BOOST = 2.2
-_FRESH_DECAY = 25.0
-_STREAK_DECAY = 0.45
+_R0 = 0.04
+_NU = 3.0
+_Q_BASE = 0.0012
+_Q_SHIFT = 0.30
+_V_INIT = 1.8
+_V_MIN = 0.008
+_V_MAX = 4.0
+_EPS_MIX = 0.06
+_CUSUM_CLIP = 0.70
 _CUSUM_THRESH = 0.20
 _CUSUM_DRIFT = 0.18
-_CUSUM_SCALE = 1.4
+_CUSUM_DECAY = 0.35
+_CUSUM_DEADZONE = 0.72
+_CUSUM_SCALE = 1.15
 _CUSUM_CAP = 4.0
-_RAW_LR_CLIP = 1.2
-_BASE_ERR_CLIP = 0.45
-_SHIFT_ERR_CLIP = 0.95
 _STEP_CLIP = 1.2
-_PRED_SHARE_W = 0.65
-_DU_SHARE_W = 0.35
 _MIN_ALPHA = 1e-6
 _MAX_ALPHA = 1e8
-_STALL_THRESHOLD = 2.0
+_LO_THETA = math.log(_MIN_ALPHA)
+_HI_THETA = math.log(_MAX_ALPHA)
+_DUTY_TAU = 40.0
 _MIN_DUTY = 0.25
+_STALL_THRESHOLD = 2.0
+_LOMAX_ALPHA = 2.5
+_LOMAX_DENOM = 2.5
 
 
 def _validate_finite_pos(val: float, name: str) -> float:
@@ -70,11 +80,12 @@ class MultiFactorETA:
         "_last_t",
         "_completed",
         "_prev_u",
-        "_alpha",
-        "_dim_obs",
+        "_theta",
+        "_v_diag",
         "_initialized",
         "_active_time",
         "_stall_time",
+        "_duty_ema",
         "_cusum_pos",
         "_cusum_neg",
         "_disp_eta",
@@ -121,11 +132,12 @@ class MultiFactorETA:
         self._last_t = now
         self._completed = [min(init_vals[j], self._totals[j]) for j in range(self._k)]
         self._prev_u = [self._completed[j] / self._totals[j] for j in range(self._k)]
-        self._alpha = [10.0] * self._k
-        self._dim_obs = [0.0] * self._k
+        self._theta = [math.log(10.0)] * self._k
+        self._v_diag = [_V_INIT] * self._k
         self._initialized = False
         self._active_time = 0.0
         self._stall_time = 0.0
+        self._duty_ema = 1.0
         self._cusum_pos = 0.0
         self._cusum_neg = 0.0
         self._disp_eta: float | None = None
@@ -173,7 +185,7 @@ class MultiFactorETA:
         new_totals = [_validate_finite_pos(t, "total") for t in totals]
         for j in range(self._k):
             scale_ratio = new_totals[j] / self._totals[j]
-            self._alpha[j] = min(max(self._alpha[j] * scale_ratio, _MIN_ALPHA), _MAX_ALPHA)
+            self._theta[j] = min(max(self._theta[j] + math.log(scale_ratio), _LO_THETA), _HI_THETA)
             self._totals[j] = new_totals[j]
             self._prev_u[j] = min(self._completed[j] / self._totals[j], 1.0)
         self._is_done = all(self._completed[j] >= self._totals[j] for j in range(self._k))
@@ -236,54 +248,75 @@ class MultiFactorETA:
         self._prev_u = u
 
         du_sum = sum(du)
+        a_duty = 1.0 - math.exp(-dt / _DUTY_TAU)
         if du_sum <= 1e-12:
             self._stall_time += dt
+            self._duty_ema = (1.0 - a_duty) * self._duty_ema
             self._is_stalled = self._stall_time >= _STALL_THRESHOLD
         else:
             self._active_time += dt
             self._stall_time = 0.0
+            self._duty_ema = (1.0 - a_duty) * self._duty_ema + a_duty
             self._is_stalled = False
+
             if not self._initialized:
                 init_a = min(max(dt / du_sum, _MIN_ALPHA), _MAX_ALPHA)
-                self._alpha = [init_a] * self._k
+                init_th = math.log(init_a)
+                self._theta = [init_th] * self._k
                 self._initialized = True
 
-            pred_dt = max(sum(self._alpha[j] * du[j] for j in range(self._k)), 1e-9)
-            raw_log_err = math.log(dt / pred_dt)
+            alphas = [math.exp(self._theta[j]) for j in range(self._k)]
+            pred_dt = max(sum(alphas[j] * du[j] for j in range(self._k)), 1e-9)
+            e_t = math.log(dt / pred_dt)
 
-            clipped_lr = max(-_RAW_LR_CLIP, min(_RAW_LR_CLIP, raw_log_err))
-            if clipped_lr > _CUSUM_THRESH:
-                self._cusum_pos = min(_CUSUM_CAP, self._cusum_pos + clipped_lr - _CUSUM_DRIFT)
-                self._cusum_neg *= _STREAK_DECAY
-            elif clipped_lr < -_CUSUM_THRESH:
-                self._cusum_neg = min(_CUSUM_CAP, self._cusum_neg - clipped_lr - _CUSUM_DRIFT)
-                self._cusum_pos *= _STREAK_DECAY
+            # 2-Streak CUSUM gate: single outlier stays below deadzone -> shift = 0.0
+            c_lr = max(-_CUSUM_CLIP, min(_CUSUM_CLIP, e_t))
+            if c_lr > _CUSUM_THRESH:
+                self._cusum_pos = min(_CUSUM_CAP, self._cusum_pos + c_lr - _CUSUM_DRIFT)
+                self._cusum_neg *= _CUSUM_DECAY
+            elif c_lr < -_CUSUM_THRESH:
+                self._cusum_neg = min(_CUSUM_CAP, self._cusum_neg - c_lr - _CUSUM_DRIFT)
+                self._cusum_pos *= _CUSUM_DECAY
             else:
-                self._cusum_pos *= _STREAK_DECAY
-                self._cusum_neg *= _STREAK_DECAY
+                self._cusum_pos *= _CUSUM_DECAY
+                self._cusum_neg *= _CUSUM_DECAY
 
-            shift = min(1.0, max(self._cusum_pos, self._cusum_neg) / _CUSUM_SCALE)
-            clip_val = _BASE_ERR_CLIP + _SHIFT_ERR_CLIP * shift
-            log_err = max(-clip_val, min(clip_val, raw_log_err))
-            lr = _BASE_LR + (_MAX_LR - _BASE_LR) * shift
+            peak_c = max(self._cusum_pos, self._cusum_neg)
+            shift = min(1.0, max(0.0, (peak_c - _CUSUM_DEADZONE) / _CUSUM_SCALE))
 
+            h = [
+                (1.0 - _EPS_MIX) * ((alphas[j] * du[j]) / pred_dt) + _EPS_MIX * (du[j] / du_sum)
+                for j in range(self._k)
+            ]
+
+            q_vec = [0.0] * self._k
+            hq = 0.0
             for j in range(self._k):
-                pred_share = (self._alpha[j] * du[j]) / pred_dt
-                du_share = du[j] / du_sum
-                share = _PRED_SHARE_W * pred_share + _DU_SHARE_W * du_share
-                fresh_mult = 1.0 + (_FRESH_BOOST - 1.0) / (1.0 + self._dim_obs[j] * _FRESH_DECAY)
-                step = max(-_STEP_CLIP, min(_STEP_CLIP, lr * log_err * share * fresh_mult))
-                self._alpha[j] = min(max(self._alpha[j] * math.exp(step), _MIN_ALPHA), _MAX_ALPHA)
-                self._dim_obs[j] += du[j]
+                vj = min(_V_MAX, self._v_diag[j] + _Q_BASE * h[j] + _Q_SHIFT * shift)
+                self._v_diag[j] = vj
+                qj = vj * h[j]
+                q_vec[j] = qj
+                hq += h[j] * qj
+
+            s0 = hq + _R0
+            w_rob = ((_NU + 1.0) / (_NU + (e_t * e_t) / max(s0, 1e-9))) ** (1.0 - shift)
+            r_eff = _R0 / max(w_rob, 0.015)
+
+            s_tot = hq + r_eff
+            if s_tot > 1e-12:
+                for j in range(self._k):
+                    k_gain = q_vec[j] / s_tot
+                    step = max(-_STEP_CLIP, min(_STEP_CLIP, k_gain * e_t))
+                    self._theta[j] = min(max(self._theta[j] + step, _LO_THETA), _HI_THETA)
+                    self._v_diag[j] = min(_V_MAX, max(_V_MIN, self._v_diag[j] - (q_vec[j] * q_vec[j]) / s_tot))
 
         if not self._initialized:
             return None
 
-        raw_eta = sum(self._alpha[j] * max(1.0 - u[j], 0.0) for j in range(self._k))
-        elapsed = t - self._start_time
-        if self._stall_time > 0.0 and self._active_time > 0.5 and elapsed > 0.0:
-            duty = max(self._active_time / elapsed, _MIN_DUTY)
-            raw_eta = raw_eta / duty
+        raw_eta = sum(math.exp(self._theta[j]) * max(1.0 - u[j], 0.0) for j in range(self._k))
+        raw_eta = raw_eta / max(self._duty_ema, _MIN_DUTY)
+        if self._stall_time >= _STALL_THRESHOLD:
+            raw_eta += (_LOMAX_ALPHA + self._stall_time) / _LOMAX_DENOM
 
         self._raw_eta = raw_eta
         if self._smoothness > 0.0 and self._disp_eta is not None:
@@ -346,5 +379,5 @@ class MultiFactorETA:
 
     @property
     def weights(self) -> tuple[float, ...]:
-        """Current estimated total seconds per full dimension (alpha vector)."""
-        return tuple(self._alpha)
+        """Current estimated total seconds per full dimension (alpha = exp(theta) vector)."""
+        return tuple(math.exp(th) for th in self._theta)

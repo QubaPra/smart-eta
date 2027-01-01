@@ -21,9 +21,9 @@ using SmartEta;
 
 var eta = new SmartEtaEstimator(5_000_000_000.0, new SmartEtaOptions(smoothness: 0.35));
 eta.Advance(50_000_000.0);
-Console.WriteLine($"{eta.Progress * 100:F1}% | ETA: {eta.FormatEta()} | {eta.FormatSpeed()}");
+Console.WriteLine($"{eta.Progress * 100:F1}% | ETA: {eta.FormatEta()} (range: {eta.FormatEtaRange()}) | {eta.FormatSpeed()}");
 
-// Multi-factor (e.g. [bytes, files]) in O(K) time
+// Multi-factor (e.g. [bytes, files]) in O(K) time (2-Streak Student-t Log-EKF)
 var mf = new MultiFactorEtaEstimator(new[] { totalBytes, totalFiles });
 mf.Advance(new[] { chunkBytes, filesDone });
 

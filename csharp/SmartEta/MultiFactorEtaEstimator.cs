@@ -7,8 +7,8 @@ namespace SmartEta
     /// <summary>
     /// Zero-dependency O(K) online ETA estimator for K simultaneous cost factors.
     /// Designed for transfers and workloads driven by multiple cost dimensions such as
-    /// [bytes, files] or [text_bytes, binary_bytes, media_bytes], using Streak-CUSUM
-    /// Adaptive Exponentiated Gradient in O(K) time and memory.
+    /// [bytes, files] or [text_bytes, binary_bytes, media_bytes], using a 2-Streak
+    /// Student-t Log-Space EKF in O(K) time and memory.
     /// </summary>
     /// <remarks>
     /// Targets <c>netstandard2.0</c> (Unity, Godot, .NET 6-11, .NET Framework) with exact
@@ -18,25 +18,31 @@ namespace SmartEta
     public sealed class MultiFactorEtaEstimator
     {
         // Core tuned constants (shared across all language ports)
-        private const double BaseLr = 0.35;
-        private const double MaxLr = 0.85;
-        private const double FreshBoost = 2.2;
-        private const double FreshDecay = 25.0;
-        private const double StreakDecay = 0.45;
+        private const double R0 = 0.04;
+        private const double Nu = 3.0;
+        private const double QBase = 0.0012;
+        private const double QShift = 0.30;
+        private const double VInit = 1.8;
+        private const double VMin = 0.008;
+        private const double VMax = 4.0;
+        private const double EpsMix = 0.06;
+        private const double CusumClip = 0.70;
         private const double CusumThresh = 0.20;
         private const double CusumDrift = 0.18;
-        private const double CusumScale = 1.4;
+        private const double CusumDecay = 0.35;
+        private const double CusumDeadzone = 0.72;
+        private const double CusumScale = 1.15;
         private const double CusumCap = 4.0;
-        private const double RawLrClip = 1.2;
-        private const double BaseErrClip = 0.45;
-        private const double ShiftErrClip = 0.95;
         private const double StepClip = 1.2;
-        private const double PredShareW = 0.65;
-        private const double DuShareW = 0.35;
         private const double MinAlpha = 1e-6;
         private const double MaxAlpha = 1e8;
-        private const double StallThreshold = 2.0;
+        private static readonly double LoTheta = Math.Log(MinAlpha);
+        private static readonly double HiTheta = Math.Log(MaxAlpha);
+        private const double DutyTau = 40.0;
         private const double MinDuty = 0.25;
+        private const double StallThreshold = 2.0;
+        private const double LomaxAlpha = 2.5;
+        private const double LomaxDenom = 2.5;
 
         private double[] _totals = Array.Empty<double>();
         private int _k;
@@ -46,11 +52,12 @@ namespace SmartEta
         private double _lastT;
         private double[] _completed = Array.Empty<double>();
         private double[] _prevU = Array.Empty<double>();
-        private double[] _alpha = Array.Empty<double>();
-        private double[] _dimObs = Array.Empty<double>();
+        private double[] _theta = Array.Empty<double>();
+        private double[] _vDiag = Array.Empty<double>();
         private bool _initialized;
         private double _activeTime;
         private double _stallTime;
+        private double _dutyEma;
         private double _cusumPos;
         private double _cusumNeg;
         private double? _dispEta;
@@ -87,13 +94,14 @@ namespace SmartEta
         /// <summary>Elapsed active+stall seconds since start (excluding paused time).</summary>
         public double Elapsed => Math.Max(_lastT - _startTime, 0.0);
 
-        /// <summary>Current estimated total seconds per full dimension (alpha vector).</summary>
+        /// <summary>Current estimated total seconds per full dimension (alpha = exp(theta) vector).</summary>
         public IReadOnlyList<double> Weights
         {
             get
             {
                 var copy = new double[_k];
-                Array.Copy(_alpha, copy, _k);
+                for (int j = 0; j < _k; j++)
+                    copy[j] = Math.Exp(_theta[j]);
                 return copy;
             }
         }
@@ -177,16 +185,17 @@ namespace SmartEta
             _lastT = now;
             _completed = new double[_k];
             _prevU = new double[_k];
-            _alpha = new double[_k];
-            _dimObs = new double[_k];
+            _theta = new double[_k];
+            _vDiag = new double[_k];
 
+            double initTheta = Math.Log(10.0);
             bool allDone = true;
             for (int j = 0; j < _k; j++)
             {
                 _completed[j] = Math.Min(initVals[j], _totals[j]);
                 _prevU[j] = _completed[j] / _totals[j];
-                _alpha[j] = 10.0;
-                _dimObs[j] = 0.0;
+                _theta[j] = initTheta;
+                _vDiag[j] = VInit;
                 if (_completed[j] < _totals[j])
                     allDone = false;
             }
@@ -194,6 +203,7 @@ namespace SmartEta
             _initialized = false;
             _activeTime = 0.0;
             _stallTime = 0.0;
+            _dutyEma = 1.0;
             _cusumPos = 0.0;
             _cusumNeg = 0.0;
             _dispEta = null;
@@ -259,7 +269,7 @@ namespace SmartEta
             for (int j = 0; j < _k; j++)
             {
                 double scaleRatio = newTotals[j] / _totals[j];
-                _alpha[j] = Clamp(_alpha[j] * scaleRatio, MinAlpha, MaxAlpha);
+                _theta[j] = Clamp(_theta[j] + Math.Log(scaleRatio), LoTheta, HiTheta);
                 _totals[j] = newTotals[j];
                 _prevU[j] = Math.Min(_completed[j] / _totals[j], 1.0);
                 if (_completed[j] < _totals[j])
@@ -360,61 +370,89 @@ namespace SmartEta
             _lastT = t;
             _prevU = u;
 
+            double aDuty = 1.0 - Math.Exp(-dt / DutyTau);
             if (duSum <= 1e-12)
             {
                 _stallTime += dt;
+                _dutyEma = (1.0 - aDuty) * _dutyEma;
                 _isStalled = _stallTime >= StallThreshold;
             }
             else
             {
                 _activeTime += dt;
                 _stallTime = 0.0;
+                _dutyEma = (1.0 - aDuty) * _dutyEma + aDuty;
                 _isStalled = false;
+
                 if (!_initialized)
                 {
                     double initA = Clamp(dt / duSum, MinAlpha, MaxAlpha);
+                    double initTh = Math.Log(initA);
                     for (int j = 0; j < _k; j++)
-                        _alpha[j] = initA;
+                        _theta[j] = initTh;
                     _initialized = true;
                 }
 
+                var alphas = new double[_k];
                 double predDtSum = 0.0;
                 for (int j = 0; j < _k; j++)
-                    predDtSum += _alpha[j] * du[j];
-                double predDt = Math.Max(predDtSum, 1e-9);
-                double rawLogErr = Math.Log(dt / predDt);
-
-                double clippedLr = Clamp(rawLogErr, -RawLrClip, RawLrClip);
-                if (clippedLr > CusumThresh)
                 {
-                    _cusumPos = Math.Min(CusumCap, _cusumPos + clippedLr - CusumDrift);
-                    _cusumNeg *= StreakDecay;
+                    double a = Math.Exp(_theta[j]);
+                    alphas[j] = a;
+                    predDtSum += a * du[j];
                 }
-                else if (clippedLr < -CusumThresh)
+                double predDt = Math.Max(predDtSum, 1e-9);
+                double eT = Math.Log(dt / predDt);
+
+                // 2-Streak CUSUM gate: single outlier stays below deadzone -> shift = 0.0
+                double cLr = Clamp(eT, -CusumClip, CusumClip);
+                if (cLr > CusumThresh)
                 {
-                    _cusumNeg = Math.Min(CusumCap, _cusumNeg - clippedLr - CusumDrift);
-                    _cusumPos *= StreakDecay;
+                    _cusumPos = Math.Min(CusumCap, _cusumPos + cLr - CusumDrift);
+                    _cusumNeg *= CusumDecay;
+                }
+                else if (cLr < -CusumThresh)
+                {
+                    _cusumNeg = Math.Min(CusumCap, _cusumNeg - cLr - CusumDrift);
+                    _cusumPos *= CusumDecay;
                 }
                 else
                 {
-                    _cusumPos *= StreakDecay;
-                    _cusumNeg *= StreakDecay;
+                    _cusumPos *= CusumDecay;
+                    _cusumNeg *= CusumDecay;
                 }
 
-                double shift = Math.Min(1.0, Math.Max(_cusumPos, _cusumNeg) / CusumScale);
-                double clipVal = BaseErrClip + ShiftErrClip * shift;
-                double logErr = Clamp(rawLogErr, -clipVal, clipVal);
-                double lr = BaseLr + (MaxLr - BaseLr) * shift;
+                double peakC = Math.Max(_cusumPos, _cusumNeg);
+                double shift = Math.Min(1.0, Math.Max(0.0, (peakC - CusumDeadzone) / CusumScale));
 
+                var h = new double[_k];
+                var qVec = new double[_k];
+                double hq = 0.0;
                 for (int j = 0; j < _k; j++)
                 {
-                    double predShare = (_alpha[j] * du[j]) / predDt;
-                    double duShare = du[j] / duSum;
-                    double share = PredShareW * predShare + DuShareW * duShare;
-                    double freshMult = 1.0 + (FreshBoost - 1.0) / (1.0 + _dimObs[j] * FreshDecay);
-                    double step = Clamp(lr * logErr * share * freshMult, -StepClip, StepClip);
-                    _alpha[j] = Clamp(_alpha[j] * Math.Exp(step), MinAlpha, MaxAlpha);
-                    _dimObs[j] += du[j];
+                    double hj = (1.0 - EpsMix) * ((alphas[j] * du[j]) / predDt) + EpsMix * (du[j] / duSum);
+                    h[j] = hj;
+                    double vj = Math.Min(VMax, _vDiag[j] + QBase * hj + QShift * shift);
+                    _vDiag[j] = vj;
+                    double qj = vj * hj;
+                    qVec[j] = qj;
+                    hq += hj * qj;
+                }
+
+                double s0 = hq + R0;
+                double wRob = Math.Pow((Nu + 1.0) / (Nu + (eT * eT) / Math.Max(s0, 1e-9)), 1.0 - shift);
+                double rEff = R0 / Math.Max(wRob, 0.015);
+
+                double sTot = hq + rEff;
+                if (sTot > 1e-12)
+                {
+                    for (int j = 0; j < _k; j++)
+                    {
+                        double kGain = qVec[j] / sTot;
+                        double step = Clamp(kGain * eT, -StepClip, StepClip);
+                        _theta[j] = Clamp(_theta[j] + step, LoTheta, HiTheta);
+                        _vDiag[j] = Clamp(_vDiag[j] - (qVec[j] * qVec[j]) / sTot, VMin, VMax);
+                    }
                 }
             }
 
@@ -423,14 +461,11 @@ namespace SmartEta
 
             double rawEta = 0.0;
             for (int j = 0; j < _k; j++)
-                rawEta += _alpha[j] * Math.Max(1.0 - u[j], 0.0);
+                rawEta += Math.Exp(_theta[j]) * Math.Max(1.0 - u[j], 0.0);
 
-            double elapsed = t - _startTime;
-            if (_stallTime > 0.0 && _activeTime > 0.5 && elapsed > 0.0)
-            {
-                double duty = Math.Max(_activeTime / elapsed, MinDuty);
-                rawEta /= duty;
-            }
+            rawEta /= Math.Max(_dutyEma, MinDuty);
+            if (_stallTime >= StallThreshold)
+                rawEta += (LomaxAlpha + _stallTime) / LomaxDenom;
 
             _rawEta = rawEta;
             if (_smoothness > 0.0 && _dispEta.HasValue)

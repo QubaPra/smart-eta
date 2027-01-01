@@ -10,8 +10,10 @@ import java.util.Locale;
  * such as {@code [bytes, files]} or {@code [textBytes, binaryBytes, mediaBytes]},
  * where 1D estimators fail when the workload mix changes mid-flight.
  *
- * <p>Algorithm: Streak-CUSUM Adaptive Exponentiated Gradient in O(K) time and memory
- * with zero matrices, zero linear solvers, and built-in stall/regime-shift handling.
+ * <p>Algorithm (v1.3.0): 2-Streak Student-t Log-Space EKF in O(K) time and memory
+ * with zero matrices, zero linear solvers, strictly positive log-parameterized
+ * costs {@code alpha_j = exp(theta_j)}, Student-t redescending outlier suppression,
+ * and 2-streak CUSUM regime-shift gating.
  * Java 8+ and Android API 21+ safe (no {@code java.time} dependency).
  *
  * <p><strong>Thread safety:</strong> A single {@code MultiFactorEta} instance is not
@@ -20,25 +22,31 @@ import java.util.Locale;
 public final class MultiFactorEta {
 
     // Core tuned constants (exact 1:1 parity across all language ports).
-    private static final double BASE_LR = 0.35;
-    private static final double MAX_LR = 0.85;
-    private static final double FRESH_BOOST = 2.2;
-    private static final double FRESH_DECAY = 25.0;
-    private static final double STREAK_DECAY = 0.45;
+    private static final double R0 = 0.04;
+    private static final double NU = 3.0;
+    private static final double Q_BASE = 0.0012;
+    private static final double Q_SHIFT = 0.30;
+    private static final double V_INIT = 1.8;
+    private static final double V_MIN = 0.008;
+    private static final double V_MAX = 4.0;
+    private static final double EPS_MIX = 0.06;
+    private static final double CUSUM_CLIP = 0.70;
     private static final double CUSUM_THRESH = 0.20;
     private static final double CUSUM_DRIFT = 0.18;
-    private static final double CUSUM_SCALE = 1.4;
+    private static final double CUSUM_DECAY = 0.35;
+    private static final double CUSUM_DEADZONE = 0.72;
+    private static final double CUSUM_SCALE = 1.15;
     private static final double CUSUM_CAP = 4.0;
-    private static final double RAW_LR_CLIP = 1.2;
-    private static final double BASE_ERR_CLIP = 0.45;
-    private static final double SHIFT_ERR_CLIP = 0.95;
     private static final double STEP_CLIP = 1.2;
-    private static final double PRED_SHARE_W = 0.65;
-    private static final double DU_SHARE_W = 0.35;
     private static final double MIN_ALPHA = 1e-6;
     private static final double MAX_ALPHA = 1e8;
-    private static final double STALL_THRESHOLD = 2.0;
+    private static final double LO_THETA = Math.log(MIN_ALPHA);
+    private static final double HI_THETA = Math.log(MAX_ALPHA);
+    private static final double DUTY_TAU = 40.0;
     private static final double MIN_DUTY = 0.25;
+    private static final double STALL_THRESHOLD = 2.0;
+    private static final double LOMAX_ALPHA = 2.5;
+    private static final double LOMAX_DENOM = 2.5;
 
     /** Optional configuration for {@link MultiFactorEta}. */
     public static final class Options {
@@ -77,11 +85,12 @@ public final class MultiFactorEta {
     private double lastT;
     private double[] completed;
     private double[] prevU;
-    private double[] alpha;
-    private double[] dimObs;
+    private double[] theta;
+    private double[] vDiag;
     private boolean initialized;
     private double activeTime;
     private double stallTime;
+    private double dutyEma;
     private double cusumPos;
     private double cusumNeg;
     private double dispEta = Double.NaN;
@@ -160,14 +169,15 @@ public final class MultiFactorEta {
         this.lastT = now;
         this.completed = new double[k];
         this.prevU = new double[k];
-        this.alpha = new double[k];
-        this.dimObs = new double[k];
+        this.theta = new double[k];
+        this.vDiag = new double[k];
+        double initTheta = Math.log(10.0);
         boolean allDone = true;
         for (int j = 0; j < k; j++) {
             this.completed[j] = Math.min(initVals[j], totals[j]);
             this.prevU[j] = this.completed[j] / totals[j];
-            this.alpha[j] = 10.0;
-            this.dimObs[j] = 0.0;
+            this.theta[j] = initTheta;
+            this.vDiag[j] = V_INIT;
             if (this.completed[j] < totals[j]) {
                 allDone = false;
             }
@@ -175,6 +185,7 @@ public final class MultiFactorEta {
         this.initialized = false;
         this.activeTime = 0.0;
         this.stallTime = 0.0;
+        this.dutyEma = 1.0;
         this.cusumPos = 0.0;
         this.cusumNeg = 0.0;
         this.done = allDone;
@@ -248,7 +259,7 @@ public final class MultiFactorEta {
         boolean allDone = true;
         for (int j = 0; j < k; j++) {
             double scaleRatio = parsed[j] / totals[j];
-            alpha[j] = Math.min(Math.max(alpha[j] * scaleRatio, MIN_ALPHA), MAX_ALPHA);
+            theta[j] = Math.min(Math.max(theta[j] + Math.log(scaleRatio), LO_THETA), HI_THETA);
             totals[j] = parsed[j];
             prevU[j] = Math.min(completed[j] / totals[j], 1.0);
             if (completed[j] < totals[j]) {
@@ -339,51 +350,74 @@ public final class MultiFactorEta {
         lastT = t;
         prevU = u;
 
+        double aDuty = 1.0 - Math.exp(-dt / DUTY_TAU);
         if (duSum <= 1e-12) {
             stallTime += dt;
+            dutyEma = (1.0 - aDuty) * dutyEma;
             stalled = stallTime >= STALL_THRESHOLD;
         } else {
             activeTime += dt;
             stallTime = 0.0;
+            dutyEma = (1.0 - aDuty) * dutyEma + aDuty;
             stalled = false;
+
             if (!initialized) {
                 double initA = Math.min(Math.max(dt / duSum, MIN_ALPHA), MAX_ALPHA);
-                Arrays.fill(alpha, initA);
+                double initTh = Math.log(initA);
+                Arrays.fill(theta, initTh);
                 initialized = true;
             }
 
+            double[] alphas = new double[k];
             double predSum = 0.0;
             for (int j = 0; j < k; j++) {
-                predSum += alpha[j] * du[j];
+                alphas[j] = Math.exp(theta[j]);
+                predSum += alphas[j] * du[j];
             }
             double predDt = Math.max(predSum, 1e-9);
-            double rawLogErr = Math.log(dt / predDt);
+            double eT = Math.log(dt / predDt);
 
-            double clippedLr = Math.max(-RAW_LR_CLIP, Math.min(RAW_LR_CLIP, rawLogErr));
-            if (clippedLr > CUSUM_THRESH) {
-                cusumPos = Math.min(CUSUM_CAP, cusumPos + clippedLr - CUSUM_DRIFT);
-                cusumNeg *= STREAK_DECAY;
-            } else if (clippedLr < -CUSUM_THRESH) {
-                cusumNeg = Math.min(CUSUM_CAP, cusumNeg - clippedLr - CUSUM_DRIFT);
-                cusumPos *= STREAK_DECAY;
+            // 2-Streak CUSUM gate: single outlier stays below deadzone -> shift = 0.0
+            double cLr = Math.max(-CUSUM_CLIP, Math.min(CUSUM_CLIP, eT));
+            if (cLr > CUSUM_THRESH) {
+                cusumPos = Math.min(CUSUM_CAP, cusumPos + cLr - CUSUM_DRIFT);
+                cusumNeg *= CUSUM_DECAY;
+            } else if (cLr < -CUSUM_THRESH) {
+                cusumNeg = Math.min(CUSUM_CAP, cusumNeg - cLr - CUSUM_DRIFT);
+                cusumPos *= CUSUM_DECAY;
             } else {
-                cusumPos *= STREAK_DECAY;
-                cusumNeg *= STREAK_DECAY;
+                cusumPos *= CUSUM_DECAY;
+                cusumNeg *= CUSUM_DECAY;
             }
 
-            double shift = Math.min(1.0, Math.max(cusumPos, cusumNeg) / CUSUM_SCALE);
-            double clipVal = BASE_ERR_CLIP + SHIFT_ERR_CLIP * shift;
-            double logErr = Math.max(-clipVal, Math.min(clipVal, rawLogErr));
-            double lr = BASE_LR + (MAX_LR - BASE_LR) * shift;
+            double peakC = Math.max(cusumPos, cusumNeg);
+            double shift = Math.min(1.0, Math.max(0.0, (peakC - CUSUM_DEADZONE) / CUSUM_SCALE));
 
+            double[] h = new double[k];
+            double[] qVec = new double[k];
+            double hq = 0.0;
             for (int j = 0; j < k; j++) {
-                double predShare = (alpha[j] * du[j]) / predDt;
-                double duShare = du[j] / duSum;
-                double share = PRED_SHARE_W * predShare + DU_SHARE_W * duShare;
-                double freshMult = 1.0 + (FRESH_BOOST - 1.0) / (1.0 + dimObs[j] * FRESH_DECAY);
-                double step = Math.max(-STEP_CLIP, Math.min(STEP_CLIP, lr * logErr * share * freshMult));
-                alpha[j] = Math.min(Math.max(alpha[j] * Math.exp(step), MIN_ALPHA), MAX_ALPHA);
-                dimObs[j] += du[j];
+                double hj = (1.0 - EPS_MIX) * ((alphas[j] * du[j]) / predDt) + EPS_MIX * (du[j] / duSum);
+                h[j] = hj;
+                double vj = Math.min(V_MAX, vDiag[j] + Q_BASE * hj + Q_SHIFT * shift);
+                vDiag[j] = vj;
+                double qj = vj * hj;
+                qVec[j] = qj;
+                hq += hj * qj;
+            }
+
+            double s0 = hq + R0;
+            double wRob = Math.pow((NU + 1.0) / (NU + (eT * eT) / Math.max(s0, 1e-9)), 1.0 - shift);
+            double rEff = R0 / Math.max(wRob, 0.015);
+
+            double sTot = hq + rEff;
+            if (sTot > 1e-12) {
+                for (int j = 0; j < k; j++) {
+                    double kGain = qVec[j] / sTot;
+                    double step = Math.max(-STEP_CLIP, Math.min(STEP_CLIP, kGain * eT));
+                    theta[j] = Math.min(Math.max(theta[j] + step, LO_THETA), HI_THETA);
+                    vDiag[j] = Math.min(V_MAX, Math.max(V_MIN, vDiag[j] - (qVec[j] * qVec[j]) / sTot));
+                }
             }
         }
 
@@ -393,12 +427,11 @@ public final class MultiFactorEta {
 
         double raw = 0.0;
         for (int j = 0; j < k; j++) {
-            raw += alpha[j] * Math.max(1.0 - u[j], 0.0);
+            raw += Math.exp(theta[j]) * Math.max(1.0 - u[j], 0.0);
         }
-        double elapsedNow = t - startTime;
-        if (stallTime > 0.0 && activeTime > 0.5 && elapsedNow > 0.0) {
-            double duty = Math.max(activeTime / elapsedNow, MIN_DUTY);
-            raw = raw / duty;
+        raw = raw / Math.max(dutyEma, MIN_DUTY);
+        if (stallTime >= STALL_THRESHOLD) {
+            raw += (LOMAX_ALPHA + stallTime) / LOMAX_DENOM;
         }
 
         rawEta = raw;
@@ -473,8 +506,14 @@ public final class MultiFactorEta {
     public double getSmoothness() { return smoothness; }
     public int getDimensionCount() { return k; }
 
-    /** Current estimated total seconds per full dimension (alpha vector). */
-    public double[] getWeights() { return Arrays.copyOf(alpha, k); }
+    /** Current estimated total seconds per full dimension (alpha = exp(theta) vector). */
+    public double[] getWeights() {
+        double[] out = new double[k];
+        for (int j = 0; j < k; j++) {
+            out[j] = Math.exp(theta[j]);
+        }
+        return out;
+    }
 
     /** Current completed values per dimension. */
     public double[] getCompleted() { return Arrays.copyOf(completed, k); }

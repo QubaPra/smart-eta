@@ -323,13 +323,19 @@ fun main() {
             minUpdateInterval = parseDoubleAt(json, miP)
         )
 
-        var sc = stepsP
+        var sc = stepsP + 1
         while (sc < arrEnd) {
-            val compP = findKey(json, sc, arrEnd, "completed")
-            if (compP < 0) break
-            val tsP = findKey(json, compP, arrEnd, "timestamp")
-            val expP = findKey(json, tsP, arrEnd, "expected_eta")
-            val fmtP = findKey(json, expP, arrEnd, "expected_formatted")
+            val objStart = json.indexOf('{', sc)
+            if (objStart < 0 || objStart >= arrEnd) break
+            val objEnd = findMatchingBracket(json, objStart, '{', '}')
+
+            val compP = findKey(json, objStart, objEnd, "completed")
+            val tsP = findKey(json, objStart, objEnd, "timestamp")
+            val expP = findKey(json, objStart, objEnd, "expected_eta")
+            val fmtP = findKey(json, objStart, objEnd, "expected_formatted")
+            val p10P = findKey(json, objStart, objEnd, "expected_p10")
+            val p90P = findKey(json, objStart, objEnd, "expected_p90")
+            val rngP = findKey(json, objStart, objEnd, "expected_range")
 
             val got = eta.update(parseDoubleAt(json, compP), parseDoubleAt(json, tsP))
             if (json.startsWith("null", expP)) {
@@ -340,8 +346,38 @@ fun main() {
             }
             val wantFmt = parseStringAt(json, fmtP)
             checkCond(eta.formatEta() == wantFmt, "$name fmt got=${eta.formatEta()} want=$wantFmt")
+
+            val gotP10 = eta.etaP10
+            val gotP90 = eta.etaP90
+            val snap = eta.snapshot()
+            checkCond(snap.etaP10 == gotP10 && snap.etaP90 == gotP90, "$name snapshot p10/p90 mismatch")
+
+            if (json.startsWith("null", p10P)) {
+                checkCond(gotP10 == null, "$name expected p10 null")
+            } else {
+                val wantP10 = parseDoubleAt(json, p10P)
+                checkCond(gotP10 != null && abs(gotP10 - wantP10) <= 1e-6, "$name p10 got=$gotP10 want=$wantP10")
+            }
+            if (json.startsWith("null", p90P)) {
+                checkCond(gotP90 == null, "$name expected p90 null")
+            } else {
+                val wantP90 = parseDoubleAt(json, p90P)
+                checkCond(gotP90 != null && abs(gotP90 - wantP90) <= 1e-6, "$name p90 got=$gotP90 want=$wantP90")
+            }
+
+            val bounds = eta.etaBounds()
+            if (gotP10 == null || gotP90 == null) {
+                checkCond(bounds == null, "$name expected null etaBounds")
+            } else {
+                checkCond(bounds != null && bounds.first == gotP10 && bounds.second == gotP90, "$name etaBounds mismatch")
+            }
+
+            val wantRng = parseStringAt(json, rngP)
+            checkCond(eta.formatEtaRange() == wantRng, "$name range got=${eta.formatEtaRange()} want=$wantRng")
+            checkCond(formatEtaRange(gotP10, gotP90) == wantRng, "$name top-level range mismatch")
+
             steps++
-            sc = fmtP + 1
+            sc = objEnd + 1
         }
         cases++
         cur = arrEnd + 1
@@ -372,6 +408,27 @@ fun main() {
     checkCond(SmartEta.formatEta(90000.0) == "1d 01h", "formatEta 90000")
     checkCond(SmartEta.formatSpeed(null) == "-- B/s", "formatSpeed null")
     checkCond(SmartEta.formatSpeed(12.34, "items") == "12.3 items/s", "formatSpeed items")
+    checkCond(formatEtaRange(null, 10.0) == "--:--", "formatEtaRange null low")
+    checkCond(formatEtaRange(10.0, null) == "--:--", "formatEtaRange null high")
+    checkCond(formatEtaRange(Double.NaN, 10.0) == "--:--", "formatEtaRange NaN")
+    checkCond(formatEtaRange(10.0, 10.0) == "10s", "formatEtaRange equal")
+    checkCond(formatEtaRange(75.0, 130.0) == "1m 15s - 2m 10s", "formatEtaRange distinct")
+
+    // Uncertainty lifecycle: setTotal, pause/resume, reset
+    val uncEst = SmartEta(total = 100.0, startTime = 0.0)
+    checkCond(uncEst.etaP10 == null && uncEst.etaP90 == null && uncEst.etaBounds() == null, "unc initial null")
+    uncEst.update(20.0, 2.0)
+    checkCond(uncEst.etaP10 != null && uncEst.etaP90 != null && uncEst.etaP10!! <= uncEst.etaP90!!, "unc bounds populated")
+    uncEst.setTotal(200.0)
+    checkCond(uncEst.etaP10 != null && uncEst.etaP90 != null && uncEst.etaP90!! > uncEst.etaP10!!, "unc setTotal recomputed")
+    uncEst.pause(2.0)
+    uncEst.resume(12.0)
+    uncEst.update(40.0, 14.0)
+    checkCond(uncEst.etaP10 != null && uncEst.etaP90 != null, "unc after pause/resume")
+    uncEst.setTotal(40.0)
+    checkCond(uncEst.etaP10 == 0.0 && uncEst.etaP90 == 0.0 && uncEst.formatEtaRange() == "0s", "unc finished via setTotal")
+    uncEst.reset(100.0, 0.0)
+    checkCond(uncEst.etaP10 == null && uncEst.etaP90 == null && uncEst.etaBounds() == null, "unc reset clears bounds")
 
     println(
         "All Kotlin tests passed! (1D: $cases cases/$steps steps, " +

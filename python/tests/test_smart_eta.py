@@ -178,10 +178,16 @@ def test_cross_language_vectors_match() -> None:
             exp = step["expected_eta"]
             if exp is None:
                 assert out is None
+                assert eta.eta_p10 is None and eta.eta_p90 is None and eta.eta_bounds() is None
             else:
                 assert out is not None
                 assert out == pytest.approx(exp, rel=1e-6, abs=1e-6)
+                assert eta.eta_p10 == pytest.approx(step["expected_p10"], rel=1e-6, abs=1e-6)
+                assert eta.eta_p90 == pytest.approx(step["expected_p90"], rel=1e-6, abs=1e-6)
+                bounds = eta.eta_bounds()
+                assert bounds is not None and bounds[0] <= bounds[1]
             assert eta.format_eta() == step["expected_formatted"]
+            assert eta.format_eta_range() == step["expected_range"]
 
 
 def test_v11_initial_resume_offset() -> None:

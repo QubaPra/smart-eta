@@ -30,6 +30,33 @@ const STALL_ALPHA = 3.0545;
 const STALL_BETA = 2.1296;
 const STALL_DUTY_WEIGHT = 0.2832;
 const JENSEN_BOOST = 0.0384;
+const UNC_Q_UP_INIT = 1.282 * 1.25;
+const UNC_Q_LO_INIT = 1.282 * 2.00;
+const UNC_ACI_GAMMA_S = 0.12;
+const UNC_ACI_GAMMA_M = 0.15;
+const LOMAX_P10_MULT = Math.pow(1.0 - 0.10, -1.0 / 2.1296) - 1.0;
+const LOMAX_P90_MULT = Math.pow(1.0 - 0.90, -1.0 / 2.1296) - 1.0;
+
+function ouPhi(x: number): number {
+  if (x < 1e-3) {
+    return 1.0 - 0.5 * x + (x * x) / 6.0;
+  }
+  if (x > 40.0) {
+    return 1.0 / x;
+  }
+  return (1.0 - Math.exp(-x)) / x;
+}
+
+function ouG(x: number): number {
+  if (x < 0.02) {
+    return (2.0 / 3.0) * x - 0.5 * x * x + (7.0 / 30.0) * x * x * x;
+  }
+  if (x > 35.0) {
+    return (2.0 * x - 3.0) / (x * x);
+  }
+  const ex = Math.exp(-x);
+  return (2.0 * x - 3.0 + 4.0 * ex - ex * ex) / (x * x);
+}
 
 function nowSeconds(): number {
   if (typeof performance !== "undefined" && typeof performance.now === "function") {
@@ -67,6 +94,19 @@ export function formatEta(seconds: number | null): string {
   const days = Math.floor(hrs / 24);
   const h = hrs % 24;
   return `${days}d ${String(h).padStart(2, "0")}h`;
+}
+
+/** Format calibrated ETA bounds into a concise range string (e.g. `1m 15s - 2m 10s`). */
+export function formatEtaRange(low: number | null, high: number | null): string {
+  if (low === null || high === null || !Number.isFinite(low) || !Number.isFinite(high)) {
+    return "--:--";
+  }
+  const sLo = formatEta(low);
+  const sHi = formatEta(high);
+  if (sLo === sHi) {
+    return sLo;
+  }
+  return `${sLo} - ${sHi}`;
 }
 
 /** Format a throughput speed (e.g. `42.5 MB/s` for bytes or `120.0 items/s`). */
@@ -123,6 +163,8 @@ export interface ETASnapshot {
   readonly isFinished: boolean;
   readonly isPaused: boolean;
   readonly etaFormatted: string;
+  readonly etaP10: number | null;
+  readonly etaP90: number | null;
 }
 
 /**
@@ -138,6 +180,8 @@ export class SmartETA {
   private _elapsed = 0.0;
   private _estimatedSpeed: number | null = null;
   private _etaSeconds: number | null = null;
+  private _etaP10: number | null = null;
+  private _etaP90: number | null = null;
 
   private _startTime = 0.0;
   private _prevT = 0.0;
@@ -184,6 +228,26 @@ export class SmartETA {
   private _lowFlowT0 = 0.0;
   private _lowFlowVEma = 0.0;
   private _lowFlowVVar = 0.0;
+
+  private _uncBDc = 0.0;
+  private _uncBDt = 0.0;
+  private _uncMuX = 0.0;
+  private _uncPrevXb = 0.0;
+  private _uncHasXb = false;
+  private _uncSigX2 = 0.12;
+  private _uncSigDiff2 = 0.015;
+  private _uncNB = 0.0;
+  private _uncTheta = 0.05;
+  private _uncQUp = UNC_Q_UP_INIT;
+  private _uncQLo = UNC_Q_LO_INIT;
+  private _uncSlotST: number | null = null;
+  private _uncSlotSC = 0.0;
+  private _uncSlotSV = 0.0;
+  private _uncSlotSSig = 0.06;
+  private _uncSlotMT: number | null = null;
+  private _uncSlotMC = 0.0;
+  private _uncSlotMV = 0.0;
+  private _uncSlotMSig = 0.06;
 
   constructor(total: number | null, options: SmartETAOptions = {}) {
     if (typeof options !== "object" || options === null || Array.isArray(options)) {
@@ -280,6 +344,28 @@ export class SmartETA {
     this._elapsed = 0.0;
     this._estimatedSpeed = null;
     this._etaSeconds = initEta;
+    this._etaP10 = initEta;
+    this._etaP90 = initEta;
+
+    this._uncBDc = 0.0;
+    this._uncBDt = 0.0;
+    this._uncMuX = 0.0;
+    this._uncPrevXb = 0.0;
+    this._uncHasXb = false;
+    this._uncSigX2 = 0.12;
+    this._uncSigDiff2 = 0.015;
+    this._uncNB = 0.0;
+    this._uncTheta = 0.05;
+    this._uncQUp = UNC_Q_UP_INIT;
+    this._uncQLo = UNC_Q_LO_INIT;
+    this._uncSlotST = null;
+    this._uncSlotSC = 0.0;
+    this._uncSlotSV = 0.0;
+    this._uncSlotSSig = 0.06;
+    this._uncSlotMT = null;
+    this._uncSlotMC = 0.0;
+    this._uncSlotMV = 0.0;
+    this._uncSlotMSig = 0.06;
   }
 
   /** Dynamically update total work units mid-run without resetting learned speed. */
@@ -289,6 +375,8 @@ export class SmartETA {
       this._baseEta = null;
       this._smoothTEnd = null;
       this._etaSeconds = null;
+      this._etaP10 = null;
+      this._etaP90 = null;
       return null;
     }
     if (!Number.isFinite(total) || total < 0.0) {
@@ -302,6 +390,8 @@ export class SmartETA {
       this._baseEta = 0.0;
       this._smoothTEnd = this._lastT;
       this._etaSeconds = 0.0;
+      this._etaP10 = 0.0;
+      this._etaP90 = 0.0;
       return 0.0;
     }
 
@@ -311,6 +401,7 @@ export class SmartETA {
         this._baseEta = eta;
         this._smoothTEnd = this._lastT + eta;
         this._etaSeconds = eta;
+        this._computeUncertaintyBounds(eta);
         return eta;
       }
     }
@@ -338,6 +429,12 @@ export class SmartETA {
     this._lowFlowT0 += pauseDur;
     if (this._smoothTEnd !== null) {
       this._smoothTEnd += pauseDur;
+    }
+    if (this._uncSlotST !== null) {
+      this._uncSlotST += pauseDur;
+    }
+    if (this._uncSlotMT !== null) {
+      this._uncSlotMT += pauseDur;
     }
     this._pausedAt = null;
   }
@@ -377,6 +474,22 @@ export class SmartETA {
 
   public get etaSeconds(): number | null {
     return this._etaSeconds;
+  }
+
+  public get etaP10(): number | null {
+    return this._etaP10;
+  }
+
+  public get etaP90(): number | null {
+    return this._etaP90;
+  }
+
+  /** Return calibrated [etaP10, etaP90] uncertainty interval in seconds, or null. */
+  public etaBounds(): [number, number] | null {
+    if (this._etaP10 === null || this._etaP90 === null) {
+      return null;
+    }
+    return [this._etaP10, this._etaP90];
   }
 
   public get remaining(): number {
@@ -449,6 +562,8 @@ export class SmartETA {
       this._smoothTEnd = this._lastT;
       this._baseEta = 0.0;
       this._etaSeconds = 0.0;
+      this._etaP10 = 0.0;
+      this._etaP90 = 0.0;
       return 0.0;
     }
 
@@ -602,6 +717,8 @@ export class SmartETA {
       this._smoothTEnd = null;
       this._baseEta = null;
       this._etaSeconds = null;
+      this._etaP10 = null;
+      this._etaP90 = null;
       return null;
     }
 
@@ -620,6 +737,8 @@ export class SmartETA {
       this._baseEta = null;
       this._smoothTEnd = null;
       this._etaSeconds = null;
+      this._etaP10 = null;
+      this._etaP90 = null;
       return null;
     }
 
@@ -692,6 +811,8 @@ export class SmartETA {
         this._smoothTEnd = null;
         this._baseEta = null;
         this._etaSeconds = null;
+        this._etaP10 = null;
+        this._etaP90 = null;
         this._estimatedSpeed = null;
         return null;
       }
@@ -703,13 +824,135 @@ export class SmartETA {
       this._smoothTEnd = null;
       this._baseEta = null;
       this._etaSeconds = null;
+      this._etaP10 = null;
+      this._etaP90 = null;
       return null;
     }
 
     const etaOut = this._applyDisplaySmoothing(rawEta, t, dt);
     this._baseEta = etaOut;
     this._etaSeconds = etaOut;
+    this._updateUncertainty(t, c, dc, dt, remaining, etaOut);
     return etaOut;
+  }
+
+  private _computeUncertaintyBounds(etaVal: number): number {
+    const el = this._elapsed > 0.5 ? this._elapsed : 0.5;
+    const hVal = etaVal > 0.5 ? etaVal : 0.5;
+    const sigCap = Math.min(Math.max(this._uncSigX2, 0.02), 2.0);
+    const xH = this._uncTheta * hVal;
+    const varPath = sigCap * ouG(xH);
+    const phiH = ouPhi(xH);
+    const oneMinusPhi = 1.0 - phiH;
+    const varMean = oneMinusPhi * oneMinusPhi * ((2.0 * sigCap) / (this._uncTheta * el + 1.5));
+    const varEarly = 0.08 * Math.exp(-el / 12.0);
+    const sigEta = Math.sqrt(Math.max(varPath + varMean + varEarly, 0.0025));
+
+    if (this._isStalled) {
+      const stD = this._stallDur;
+      const stP10 = (STALL_ALPHA + stD) * LOMAX_P10_MULT;
+      const stP90 = (STALL_ALPHA + stD) * LOMAX_P90_MULT;
+      const remStall = (STALL_ALPHA + stD) / Math.max(STALL_BETA - 1.0, 0.25);
+      const baseTr = Math.max(etaVal - remStall, 0.0);
+      this._etaP10 = baseTr * Math.exp(-this._uncQLo * sigEta) + stP10;
+      this._etaP90 = baseTr * Math.exp(this._uncQUp * sigEta) + stP90;
+    } else {
+      this._etaP10 = etaVal * Math.exp(-this._uncQLo * sigEta);
+      this._etaP90 = Math.min(etaVal * Math.exp(this._uncQUp * sigEta), 5.0 * etaVal + 60.0);
+    }
+    return sigEta;
+  }
+
+  private _updateUncertainty(
+    t: number,
+    c: number,
+    dc: number,
+    dt: number,
+    remaining: number,
+    etaOut: number,
+  ): void {
+    if (dt > 0.0 && dc > 0.0 && !this._isStalled) {
+      this._uncBDc += dc;
+      this._uncBDt += dt;
+      if (this._uncBDt >= 1.0) {
+        const vb = this._uncBDc / this._uncBDt;
+        const xb = Math.log(vb > EPS ? vb : EPS);
+        const aMu = 1.0 - Math.exp(-this._uncBDt / 60.0);
+        if (!this._uncHasXb) {
+          this._uncMuX = xb;
+          this._uncHasXb = true;
+        } else {
+          const dx = xb - this._uncMuX;
+          this._uncMuX += aMu * dx;
+          this._uncSigX2 = (1.0 - aMu) * this._uncSigX2 + aMu * Math.min(dx * dx, 4.0);
+          const ddx = xb - this._uncPrevXb;
+          this._uncSigDiff2 =
+            (1.0 - aMu) * this._uncSigDiff2 + aMu * Math.min((ddx * ddx) / this._uncBDt, 6.0);
+          this._uncNB += 1.0;
+          const thRaw = this._uncSigDiff2 / (2.0 * Math.max(this._uncSigX2, 0.02));
+          this._uncTheta = Math.max(
+            0.004,
+            Math.min(0.80, (this._uncNB * thRaw + 8.0 * 0.05) / (this._uncNB + 8.0)),
+          );
+        }
+        this._uncPrevXb = xb;
+        this._uncBDc = 0.0;
+        this._uncBDt = 0.0;
+      }
+    }
+
+    const sigEta = this._computeUncertaintyBounds(etaOut);
+    const vPred = Math.max(remaining / Math.max(etaOut, 1e-6), EPS);
+    const sigSlot = sigEta > 0.06 ? sigEta : 0.06;
+
+    // 2-slot O(1) Adaptive Conformal Inference (3s & 15s)
+    if (this._uncSlotST === null) {
+      this._uncSlotST = t;
+      this._uncSlotSC = c;
+      this._uncSlotSV = vPred;
+      this._uncSlotSSig = sigSlot;
+    } else if (t - this._uncSlotST >= 3.0) {
+      const vReal = (c - this._uncSlotSC) / (t - this._uncSlotST);
+      if (vReal > EPS) {
+        const zS = Math.log(this._uncSlotSV / vReal) / this._uncSlotSSig;
+        this._uncQUp = Math.max(
+          0.70,
+          Math.min(3.8, this._uncQUp + UNC_ACI_GAMMA_S * ((zS > this._uncQUp ? 1.0 : 0.0) - 0.10)),
+        );
+        this._uncQLo = Math.max(
+          0.70,
+          Math.min(3.8, this._uncQLo + UNC_ACI_GAMMA_S * ((-zS > this._uncQLo ? 1.0 : 0.0) - 0.10)),
+        );
+      }
+      this._uncSlotST = t;
+      this._uncSlotSC = c;
+      this._uncSlotSV = vPred;
+      this._uncSlotSSig = sigSlot;
+    }
+
+    if (this._uncSlotMT === null) {
+      this._uncSlotMT = t;
+      this._uncSlotMC = c;
+      this._uncSlotMV = vPred;
+      this._uncSlotMSig = sigSlot;
+    } else if (t - this._uncSlotMT >= 15.0) {
+      const vReal = (c - this._uncSlotMC) / (t - this._uncSlotMT);
+      if (vReal > EPS) {
+        const zM = Math.log(this._uncSlotMV / vReal) / this._uncSlotMSig;
+        this._uncQUp = Math.max(
+          0.70,
+          Math.min(3.8, this._uncQUp + UNC_ACI_GAMMA_M * ((zM > this._uncQUp ? 1.0 : 0.0) - 0.10)),
+        );
+        this._uncQLo = Math.max(
+          0.70,
+          Math.min(3.8, this._uncQLo + UNC_ACI_GAMMA_M * ((-zM > this._uncQLo ? 1.0 : 0.0) - 0.10)),
+        );
+      }
+      this._uncSlotMT = t;
+      this._uncSlotMC = c;
+      this._uncSlotMV = vPred;
+      this._uncSlotMSig = sigSlot;
+    }
   }
 
   /** Increment completed units by `delta` and return estimated remaining seconds. */
@@ -735,6 +978,8 @@ export class SmartETA {
       isFinished: this.isFinished,
       isPaused: this.isPaused,
       etaFormatted: formatEta(eta),
+      etaP10: this._etaP10,
+      etaP90: this._etaP90,
     });
   }
 
@@ -752,6 +997,11 @@ export class SmartETA {
   /** Format current ETA into a human-readable string. */
   public formatEta(): string {
     return formatEta(this._etaSeconds);
+  }
+
+  /** Format calibrated (etaP10, etaP90) interval (e.g. `1m 15s - 2m 10s`). */
+  public formatEtaRange(): string {
+    return formatEtaRange(this._etaP10, this._etaP90);
   }
 
   /** Format current estimated speed (e.g. `42.5 MB/s`). */

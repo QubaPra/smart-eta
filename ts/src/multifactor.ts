@@ -6,32 +6,42 @@
  * binaryBytes, mediaBytes] (compression), where 1D byte-only estimators fail
  * when the workload mix changes mid-flight.
  *
- * Algorithm: Streak-CUSUM Adaptive Exponentiated Gradient in O(K) time and memory
- * with zero matrices, zero linear solvers, and built-in stall/regime-shift handling.
+ * Algorithm (v1.3.0): 2-Streak Student-t Log-Space EKF (Diagonal O(K), zero
+ * matrices, zero linear solvers). Parameterizes factor costs as alpha_j = exp(theta_j)
+ * so costs stay strictly positive without NNLS, uses exact Student-t redescending
+ * weights to suppress single-tick outliers (e.g. antivirus locks), and opens
+ * process noise via a 2-streak CUSUM gate on sustained speed shifts (e.g. USB
+ * RAM-cache cliffs or thermal throttling).
  */
 
 import { formatEta } from "./estimator.ts";
 
 // Core tuned constants (shared across all 8 language ports)
-const BASE_LR = 0.35;
-const MAX_LR = 0.85;
-const FRESH_BOOST = 2.2;
-const FRESH_DECAY = 25.0;
-const STREAK_DECAY = 0.45;
+const R0 = 0.04;
+const NU = 3.0;
+const Q_BASE = 0.0012;
+const Q_SHIFT = 0.30;
+const V_INIT = 1.8;
+const V_MIN = 0.008;
+const V_MAX = 4.0;
+const EPS_MIX = 0.06;
+const CUSUM_CLIP = 0.70;
 const CUSUM_THRESH = 0.20;
 const CUSUM_DRIFT = 0.18;
-const CUSUM_SCALE = 1.4;
+const CUSUM_DECAY = 0.35;
+const CUSUM_DEADZONE = 0.72;
+const CUSUM_SCALE = 1.15;
 const CUSUM_CAP = 4.0;
-const RAW_LR_CLIP = 1.2;
-const BASE_ERR_CLIP = 0.45;
-const SHIFT_ERR_CLIP = 0.95;
 const STEP_CLIP = 1.2;
-const PRED_SHARE_W = 0.65;
-const DU_SHARE_W = 0.35;
 const MIN_ALPHA = 1e-6;
 const MAX_ALPHA = 1e8;
-const STALL_THRESHOLD = 2.0;
+const LO_THETA = Math.log(MIN_ALPHA);
+const HI_THETA = Math.log(MAX_ALPHA);
+const DUTY_TAU = 40.0;
 const MIN_DUTY = 0.25;
+const STALL_THRESHOLD = 2.0;
+const LOMAX_ALPHA = 2.5;
+const LOMAX_DENOM = 2.5;
 
 function nowSeconds(): number {
   if (typeof performance !== "undefined" && typeof performance.now === "function") {
@@ -96,11 +106,12 @@ export class MultiFactorETA {
   private _lastT = 0.0;
   private _completed: number[] = [];
   private _prevU: number[] = [];
-  private _alpha: number[] = [];
-  private _dimObs: number[] = [];
+  private _theta: number[] = [];
+  private _vDiag: number[] = [];
   private _initialized = false;
   private _activeTime = 0.0;
   private _stallTime = 0.0;
+  private _dutyEma = 1.0;
   private _cusumPos = 0.0;
   private _cusumNeg = 0.0;
   private _dispEta: number | null = null;
@@ -159,11 +170,12 @@ export class MultiFactorETA {
         allDone = false;
       }
     }
-    this._alpha = new Array<number>(this._k).fill(10.0);
-    this._dimObs = new Array<number>(this._k).fill(0.0);
+    this._theta = new Array<number>(this._k).fill(Math.log(10.0));
+    this._vDiag = new Array<number>(this._k).fill(V_INIT);
     this._initialized = false;
     this._activeTime = 0.0;
     this._stallTime = 0.0;
+    this._dutyEma = 1.0;
     this._cusumPos = 0.0;
     this._cusumNeg = 0.0;
     this._dispEta = allDone ? 0.0 : null;
@@ -221,7 +233,7 @@ export class MultiFactorETA {
       const oldTot = this._totals[j]!;
       const newTot = newTotals[j]!;
       const scaleRatio = newTot / oldTot;
-      this._alpha[j] = Math.min(Math.max(this._alpha[j]! * scaleRatio, MIN_ALPHA), MAX_ALPHA);
+      this._theta[j] = Math.min(Math.max(this._theta[j]! + Math.log(scaleRatio), LO_THETA), HI_THETA);
       this._totals[j] = newTot;
       this._prevU[j] = Math.min(this._completed[j]! / newTot, 1.0);
       if (this._completed[j]! < newTot) {
@@ -314,53 +326,76 @@ export class MultiFactorETA {
     this._lastT = t;
     this._prevU = u;
 
+    const aDuty = 1.0 - Math.exp(-dt / DUTY_TAU);
     if (duSum <= 1e-12) {
       this._stallTime += dt;
+      this._dutyEma = (1.0 - aDuty) * this._dutyEma;
       this._isStalled = this._stallTime >= STALL_THRESHOLD;
     } else {
       this._activeTime += dt;
       this._stallTime = 0.0;
+      this._dutyEma = (1.0 - aDuty) * this._dutyEma + aDuty;
       this._isStalled = false;
+
       if (!this._initialized) {
         const initA = Math.min(Math.max(dt / duSum, MIN_ALPHA), MAX_ALPHA);
-        this._alpha.fill(initA);
+        this._theta.fill(Math.log(initA));
         this._initialized = true;
       }
 
+      const alphas = new Array<number>(this._k);
       let predDtRaw = 0.0;
       for (let j = 0; j < this._k; j++) {
-        predDtRaw += this._alpha[j]! * du[j]!;
+        const aj = Math.exp(this._theta[j]!);
+        alphas[j] = aj;
+        predDtRaw += aj * du[j]!;
       }
       const predDt = Math.max(predDtRaw, 1e-9);
-      const rawLogErr = Math.log(dt / predDt);
+      const eT = Math.log(dt / predDt);
 
-      const clippedLr = Math.max(-RAW_LR_CLIP, Math.min(RAW_LR_CLIP, rawLogErr));
-      if (clippedLr > CUSUM_THRESH) {
-        this._cusumPos = Math.min(CUSUM_CAP, this._cusumPos + clippedLr - CUSUM_DRIFT);
-        this._cusumNeg *= STREAK_DECAY;
-      } else if (clippedLr < -CUSUM_THRESH) {
-        this._cusumNeg = Math.min(CUSUM_CAP, this._cusumNeg - clippedLr - CUSUM_DRIFT);
-        this._cusumPos *= STREAK_DECAY;
+      // 2-Streak CUSUM gate: single outlier stays below deadzone -> shift = 0.0
+      const cLr = Math.max(-CUSUM_CLIP, Math.min(CUSUM_CLIP, eT));
+      if (cLr > CUSUM_THRESH) {
+        this._cusumPos = Math.min(CUSUM_CAP, this._cusumPos + cLr - CUSUM_DRIFT);
+        this._cusumNeg *= CUSUM_DECAY;
+      } else if (cLr < -CUSUM_THRESH) {
+        this._cusumNeg = Math.min(CUSUM_CAP, this._cusumNeg - cLr - CUSUM_DRIFT);
+        this._cusumPos *= CUSUM_DECAY;
       } else {
-        this._cusumPos *= STREAK_DECAY;
-        this._cusumNeg *= STREAK_DECAY;
+        this._cusumPos *= CUSUM_DECAY;
+        this._cusumNeg *= CUSUM_DECAY;
       }
 
-      const shift = Math.min(1.0, Math.max(this._cusumPos, this._cusumNeg) / CUSUM_SCALE);
-      const clipVal = BASE_ERR_CLIP + SHIFT_ERR_CLIP * shift;
-      const logErr = Math.max(-clipVal, Math.min(clipVal, rawLogErr));
-      const lr = BASE_LR + (MAX_LR - BASE_LR) * shift;
+      const peakC = Math.max(this._cusumPos, this._cusumNeg);
+      const shift = Math.min(1.0, Math.max(0.0, (peakC - CUSUM_DEADZONE) / CUSUM_SCALE));
 
+      const h = new Array<number>(this._k);
+      const qVec = new Array<number>(this._k);
+      let hq = 0.0;
       for (let j = 0; j < this._k; j++) {
         const duj = du[j]!;
-        const aj = this._alpha[j]!;
-        const predShare = (aj * duj) / predDt;
-        const duShare = duj / duSum;
-        const share = PRED_SHARE_W * predShare + DU_SHARE_W * duShare;
-        const freshMult = 1.0 + (FRESH_BOOST - 1.0) / (1.0 + this._dimObs[j]! * FRESH_DECAY);
-        const step = Math.max(-STEP_CLIP, Math.min(STEP_CLIP, lr * logErr * share * freshMult));
-        this._alpha[j] = Math.min(Math.max(aj * Math.exp(step), MIN_ALPHA), MAX_ALPHA);
-        this._dimObs[j] = this._dimObs[j]! + duj;
+        const hj = (1.0 - EPS_MIX) * ((alphas[j]! * duj) / predDt) + EPS_MIX * (duj / duSum);
+        h[j] = hj;
+        const vj = Math.min(V_MAX, this._vDiag[j]! + Q_BASE * hj + Q_SHIFT * shift);
+        this._vDiag[j] = vj;
+        const qj = vj * hj;
+        qVec[j] = qj;
+        hq += hj * qj;
+      }
+
+      const s0 = hq + R0;
+      const wRob = Math.pow((NU + 1.0) / (NU + (eT * eT) / Math.max(s0, 1e-9)), 1.0 - shift);
+      const rEff = R0 / Math.max(wRob, 0.015);
+
+      const sTot = hq + rEff;
+      if (sTot > 1e-12) {
+        for (let j = 0; j < this._k; j++) {
+          const qj = qVec[j]!;
+          const kGain = qj / sTot;
+          const step = Math.max(-STEP_CLIP, Math.min(STEP_CLIP, kGain * eT));
+          this._theta[j] = Math.min(Math.max(this._theta[j]! + step, LO_THETA), HI_THETA);
+          this._vDiag[j] = Math.min(V_MAX, Math.max(V_MIN, this._vDiag[j]! - (qj * qj) / sTot));
+        }
       }
     }
 
@@ -370,12 +405,11 @@ export class MultiFactorETA {
 
     let rawEta = 0.0;
     for (let j = 0; j < this._k; j++) {
-      rawEta += this._alpha[j]! * Math.max(1.0 - u[j]!, 0.0);
+      rawEta += Math.exp(this._theta[j]!) * Math.max(1.0 - u[j]!, 0.0);
     }
-    const elapsed = t - this._startTime;
-    if (this._stallTime > 0.0 && this._activeTime > 0.5 && elapsed > 0.0) {
-      const duty = Math.max(this._activeTime / elapsed, MIN_DUTY);
-      rawEta = rawEta / duty;
+    rawEta = rawEta / Math.max(this._dutyEma, MIN_DUTY);
+    if (this._stallTime >= STALL_THRESHOLD) {
+      rawEta += (LOMAX_ALPHA + this._stallTime) / LOMAX_DENOM;
     }
 
     this._rawEta = rawEta;
@@ -451,8 +485,8 @@ export class MultiFactorETA {
     return Math.max(this._lastT - this._startTime, 0.0);
   }
 
-  /** Current estimated total seconds per full dimension (alpha vector). */
+  /** Current estimated total seconds per full dimension (alpha = exp(theta) vector). */
   public get weights(): readonly number[] {
-    return this._alpha.slice();
+    return this._theta.map((th) => Math.exp(th));
   }
 }

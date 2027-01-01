@@ -1,27 +1,31 @@
 /**
- * Multi-stage pipeline and ML-epoch ETA estimator (Consistency-Gated Empirical Bayes).
+ * Multi-stage pipeline and ML-epoch ETA estimator (Pure James-Stein + Fenton-Wilkinson).
  *
  * Combines per-stage SmartETA (handling stalls, bursts, and speed drops inside
- * the active stage) with consistency-gated Empirical Bayes scaling for future stages:
- * - When priors are estimated seconds (`priorsAreSeconds: true`), scales future
- *   stages by the observed hardware speed factor when completed stages agree, and
- *   automatically shrinks back toward stage priors when stages have uncorrelated
- *   bottlenecks (e.g. fast network + slow disk).
- * - When priors are relative weights (`priorsAreSeconds: false`, e.g. ML epochs),
- *   detects slow stage-0 JIT/cache warmup (>1.5x slower than stage 1) and adapts
- *   via recency-weighted EMA.
+ * the active stage) with:
+ * - When priors are estimated seconds (`priorsAreSeconds: true`): Pure James-Stein
+ *   SNR Empirical Bayes shrinkage + Fenton-Wilkinson multi-stage sum correction +
+ *   stall-discounted stage reliability weights + smooth cold-start boundary prior.
+ * - When priors are relative weights (`priorsAreSeconds: false`, e.g. ML epochs):
+ *   stage-0 JIT/cache warmup detection (>1.5x slower than stage 1), recency-weighted
+ *   EMA, and shrunken linear drift tracking for thermal throttling.
  */
 
 import { SmartETA, formatEta } from "./estimator.ts";
 
 // Core tuned constants (shared across all 8 language ports)
 const MIN_RATIO = 1e-4;
-const CUR_STAGE_FRAC_SEC = 0.12;
-const CUR_STAGE_WEIGHT_MULT = 1.15;
-const MULTI_KAPPA_BASE = 0.12;
-const MULTI_KAPPA_VAR_MULT = 3.5;
-const SINGLE_KAPPA_BASE = 0.45;
-const SINGLE_KAPPA_LOG_MULT = 0.35;
+const COLD_PRIOR_FRAC = 0.20;
+const COLD_PRIOR_TAU = 0.05;
+const CUR_WEIGHT_HALF = 0.08;
+const MIN_STALL_WEIGHT = 0.25;
+const SEC_CUR_FRAC = 0.06;
+const SEC_WARMUP_RATIO = 1.6;
+const SEC_WARMUP_WEIGHT = 0.20;
+const SINGLE_SIGMA_BASE = 0.50;
+const SINGLE_SIGMA_LOG_MULT = 0.40;
+const FW_SCALE = 0.40;
+const FW_SIG_CAP = 0.60;
 const WARMUP_RATIO = 1.5;
 const EMA_ALPHA = 0.45;
 const WARMUP_LIVE_FRAC = 0.25;
@@ -29,6 +33,9 @@ const WARMUP_LIVE_MULT = 1.2;
 const WARMUP_LIVE_CAP = 0.85;
 const WEIGHT_CUR_FRAC = 0.20;
 const WEIGHT_CUR_MULT = 0.30;
+const DRIFT_SHRINK_C = 2.5;
+const DRIFT_MIN = -0.04;
+const DRIFT_MAX = 0.05;
 
 function nowSeconds(): number {
   if (typeof performance !== "undefined" && typeof performance.now === "function") {
@@ -79,9 +86,15 @@ export class StageETA {
   private _activeIdx = -1;
   private _activeEta: SmartETA | null = null;
   private _activeStartT = 0.0;
+  private _activeStalledTicks = 0;
+  private _activeTotalTicks = 0;
   private readonly _stageCompleted: boolean[];
   private readonly _stageDurations: (number | null)[];
   private readonly _completedRatios: number[] = [];
+  private readonly _completedLogRatios: number[] = [];
+  private readonly _completedWeights: number[] = [];
+  private readonly _completedIndices: number[] = [];
+  private _lastScale = 1.0;
   private _dispEta: number | null = null;
   private _lastT: number | null;
   private _pausedAt: number | null = null;
@@ -164,11 +177,18 @@ export class StageETA {
       this._stageCompleted[idx] = true;
       this._stageDurations[idx] = dur;
       if (dur > 0.0) {
-        this._completedRatios.push(dur / this._priors[idx]!);
+        const rDone = dur / this._priors[idx]!;
+        const rho = 1.0 - this._activeStalledTicks / Math.max(this._activeTotalTicks, 1);
+        this._completedRatios.push(rDone);
+        this._completedLogRatios.push(Math.log(Math.max(rDone, MIN_RATIO)));
+        this._completedWeights.push(Math.max(MIN_STALL_WEIGHT, rho * rho));
+        this._completedIndices.push(idx);
       }
     }
     this._activeEta = null;
     this._activeIdx = -1;
+    this._activeStalledTicks = 0;
+    this._activeTotalTicks = 0;
     this._lastT = t;
     if (this.isDone) {
       this._dispEta = 0.0;
@@ -187,6 +207,8 @@ export class StageETA {
     }
     this._activeIdx = index;
     this._activeStartT = t;
+    this._activeStalledTicks = 0;
+    this._activeTotalTicks = 0;
     this._activeEta = new SmartETA(total, {
       smoothness: 0.0,
       initial: options.initial ?? 0.0,
@@ -203,91 +225,201 @@ export class StageETA {
     this._activeEta.setTotal(total);
   }
 
-  private _computeFutureEta(curEl: number, curFrac: number, curRem: number): number {
-    let remPriors = 0.0;
+  private _computeStageAndFuture(
+    curEl: number,
+    curFrac: number,
+    curRem: number,
+    mutateScale: boolean,
+  ): [number, number] {
+    const curP = this._priors[this._activeIdx]!;
+
+    // Cold-start prior ONLY when priorsAreSeconds is true
+    let curRemEff: number;
+    if (this._priorsAreSeconds && curFrac < COLD_PRIOR_FRAC) {
+      const priorCurRem = Math.max(curP * this._lastScale - curEl, 0.0);
+      const lamCold = Math.exp(-curFrac / COLD_PRIOR_TAU);
+      curRemEff = (1.0 - lamCold) * curRem + lamCold * priorCurRem;
+    } else {
+      curRemEff = curRem;
+    }
+
+    const remList: number[] = [];
+    let pRem = 0.0;
     for (let j = 0; j < this._m; j++) {
       if (j !== this._activeIdx && !this._stageCompleted[j]) {
-        remPriors += this._priors[j]!;
+        const p = this._priors[j]!;
+        remList.push(p);
+        pRem += p;
       }
     }
-    if (remPriors <= 0.0) {
-      return 0.0;
+    if (pRem <= 0.0) {
+      return [curRemEff, 0.0];
     }
 
-    const curP = this._priors[this._activeIdx]!;
-    const curRatio = (curEl + curRem) / curP;
+    const curRatio = Math.max((curEl + curRemEff) / curP, MIN_RATIO);
+    const curRho = 1.0 - this._activeStalledTicks / Math.max(this._activeTotalTicks, 1);
+    const wCurBase = (curFrac * curFrac) / (curFrac * curFrac + CUR_WEIGHT_HALF);
+    const wCur = wCurBase * Math.max(MIN_STALL_WEIGHT, curRho * curRho);
 
     if (this._priorsAreSeconds) {
-      const logVals: number[] = [];
-      const weights: number[] = [];
-      for (const r of this._completedRatios) {
-        logVals.push(Math.log(Math.max(r, MIN_RATIO)));
-        weights.push(1.0);
+      const ys = this._completedLogRatios.slice();
+      const ws = this._completedWeights.slice();
+      if (
+        this._completedRatios.length >= 2 &&
+        this._completedRatios[0]! > SEC_WARMUP_RATIO * this._completedRatios[1]!
+      ) {
+        ws[0] = Math.min(ws[0]!, SEC_WARMUP_WEIGHT);
       }
-      if (curFrac > CUR_STAGE_FRAC_SEC) {
-        logVals.push(Math.log(Math.max(curRatio, MIN_RATIO)));
-        weights.push(Math.min(1.0, curFrac * CUR_STAGE_WEIGHT_MULT));
+      if (curFrac > SEC_CUR_FRAC) {
+        ys.push(Math.log(curRatio));
+        ws.push(wCur);
+      }
+
+      let wSum = 0.0;
+      for (let i = 0; i < ws.length; i++) {
+        wSum += ws[i]!;
       }
 
       let scale: number;
-      if (logVals.length === 0) {
+      if (wSum <= 1e-6) {
         scale = 1.0;
       } else {
-        let wTot = 0.0;
-        let wLogSum = 0.0;
-        for (let i = 0; i < logVals.length; i++) {
-          const w = weights[i]!;
-          wTot += w;
-          wLogSum += w * logVals[i]!;
+        let wySum = 0.0;
+        let wSq = 0.0;
+        for (let i = 0; i < ys.length; i++) {
+          const w = ws[i]!;
+          wySum += w * ys[i]!;
+          wSq += w * w;
         }
-        const logMean = wLogSum / wTot;
-        let effKappa: number;
-        if (logVals.length >= 2) {
+        const yBar = wySum / wSum;
+        const nEff = (wSum * wSum) / Math.max(wSq, 1e-9);
+        let sY2: number;
+        let sigmaBar2: number;
+        if (nEff >= 1.5 && ys.length >= 2) {
+          const denom = Math.max(wSum - wSq / wSum, 0.5);
           let wVarSum = 0.0;
-          for (let i = 0; i < logVals.length; i++) {
-            const diff = logVals[i]! - logMean;
-            wVarSum += weights[i]! * diff * diff;
+          for (let i = 0; i < ys.length; i++) {
+            const diff = ys[i]! - yBar;
+            wVarSum += ws[i]! * diff * diff;
           }
-          const variance = wVarSum / wTot;
-          effKappa = MULTI_KAPPA_BASE + MULTI_KAPPA_VAR_MULT * variance;
+          sY2 = wVarSum / denom;
+          sigmaBar2 = sY2 / wSum;
         } else {
-          effKappa = SINGLE_KAPPA_BASE + SINGLE_KAPPA_LOG_MULT * Math.abs(logMean);
+          sY2 = 0.15;
+          sigmaBar2 = SINGLE_SIGMA_BASE + SINGLE_SIGMA_LOG_MULT * Math.abs(yBar);
         }
-        scale = Math.exp((wTot * logMean) / (wTot + effKappa));
+
+        const tau2 = Math.max(0.0, yBar * yBar - sigmaBar2);
+        const muEb = tau2 + sigmaBar2 > 1e-9 ? (tau2 / (tau2 + sigmaBar2)) * yBar : 0.0;
+
+        let deltaFw = 0.0;
+        if (remList.length >= 2 && sY2 > 1e-4 && nEff >= 1.5) {
+          let pSqSum = 0.0;
+          for (let i = 0; i < remList.length; i++) {
+            const p = remList[i]!;
+            pSqSum += p * p;
+          }
+          const hRem = pSqSum / (pRem * pRem);
+          const sigCap = Math.min(sY2, FW_SIG_CAP);
+          deltaFw = FW_SCALE * (0.5 * sigCap - 0.5 * Math.log(1.0 + hRem * (Math.exp(sigCap) - 1.0)));
+        }
+        scale = Math.exp(muEb + deltaFw);
       }
-      return remPriors * scale;
+
+      if (mutateScale) {
+        this._lastScale = scale;
+      }
+      return [curRemEff, pRem * scale];
     }
 
-    // Relative weights mode (no prior seconds, e.g. ML epochs)
-    let scale: number;
+    // Relative weights mode (ML epochs / equal weights)
     if (this._completedRatios.length === 0) {
-      scale = curRatio;
-    } else {
-      let emaR = this._completedRatios[0]!;
-      for (let j = 1; j < this._completedRatios.length; j++) {
-        const r = this._completedRatios[j]!;
-        if (j === 1 && this._completedRatios[0]! > WARMUP_RATIO * r) {
-          emaR = r;
-        } else {
-          emaR = (1.0 - EMA_ALPHA) * emaR + EMA_ALPHA * r;
-        }
+      if (mutateScale) {
+        this._lastScale = curRatio;
       }
+      return [curRemEff, pRem * curRatio];
+    }
 
-      if (
-        this._completedRatios.length === 1 &&
-        curFrac > WARMUP_LIVE_FRAC &&
-        this._completedRatios[0]! > WARMUP_RATIO * curRatio
-      ) {
-        const wCur = Math.min(WARMUP_LIVE_CAP, curFrac * WARMUP_LIVE_MULT);
-        scale = (1.0 - wCur) * emaR + wCur * curRatio;
-      } else if (curFrac > WEIGHT_CUR_FRAC) {
-        const wCur = WEIGHT_CUR_MULT * curFrac;
-        scale = (1.0 - wCur) * emaR + wCur * curRatio;
-      } else {
-        scale = emaR;
+    const startK =
+      this._completedRatios.length >= 2 &&
+      this._completedRatios[0]! > WARMUP_RATIO * this._completedRatios[1]!
+        ? 1
+        : 0;
+    const effR = this._completedRatios.slice(startK);
+    const effY = this._completedLogRatios.slice(startK);
+    const effIdx = this._completedIndices.slice(startK);
+
+    let emaR = effR[0]!;
+    for (let i = 1; i < effR.length; i++) {
+      emaR = (1.0 - EMA_ALPHA) * emaR + EMA_ALPHA * effR[i]!;
+    }
+
+    let baseR: number;
+    if (
+      this._completedRatios.length === 1 &&
+      curFrac > WARMUP_LIVE_FRAC &&
+      this._completedRatios[0]! > WARMUP_RATIO * curRatio
+    ) {
+      const wB = Math.min(WARMUP_LIVE_CAP, curFrac * WARMUP_LIVE_MULT);
+      baseR = (1.0 - wB) * emaR + wB * curRatio;
+    } else if (curFrac > WEIGHT_CUR_FRAC) {
+      const wB = WEIGHT_CUR_MULT * curFrac;
+      baseR = (1.0 - wB) * emaR + wB * curRatio;
+    } else {
+      baseR = emaR;
+    }
+
+    // Shrunken linear drift for thermal throttling in ML epochs
+    let bEff = 0.0;
+    const nEffY = effY.length;
+    if (nEffY >= 3) {
+      let xSum = 0.0;
+      let ySum = 0.0;
+      for (let i = 0; i < nEffY; i++) {
+        xSum += effIdx[i]!;
+        ySum += effY[i]!;
+      }
+      const xm = xSum / nEffY;
+      const ym = ySum / nEffY;
+      let sxx = 0.0;
+      for (let i = 0; i < nEffY; i++) {
+        const dx = effIdx[i]! - xm;
+        sxx += dx * dx;
+      }
+      if (sxx > 0.5) {
+        let sxy = 0.0;
+        for (let i = 0; i < nEffY; i++) {
+          sxy += (effIdx[i]! - xm) * (effY[i]! - ym);
+        }
+        const bHat = sxy / sxx;
+        let sse = 0.0;
+        for (let i = 0; i < nEffY; i++) {
+          const resid = effY[i]! - (ym + bHat * (effIdx[i]! - xm));
+          sse += resid * resid;
+        }
+        const s2 = sse / Math.max(nEffY - 2, 1);
+        const seB = Math.sqrt(Math.max(s2 / sxx, 1e-8));
+        const tStat = Math.abs(bHat) / Math.max(seB, 1e-3);
+        const shrink = Math.max(0.0, 1.0 - DRIFT_SHRINK_C / Math.max(tStat * tStat, 1e-6));
+        bEff = Math.max(DRIFT_MIN, Math.min(DRIFT_MAX, bHat * shrink));
       }
     }
-    return remPriors * scale;
+
+    if (mutateScale) {
+      this._lastScale = baseR;
+    }
+
+    let futureEta: number;
+    if (Math.abs(bEff) > 1e-4) {
+      futureEta = 0.0;
+      for (let i = 0; i < remList.length; i++) {
+        const stepI = i + 1;
+        futureEta += remList[i]! * baseR * Math.exp(bEff * Math.min(stepI, 10));
+      }
+    } else {
+      futureEta = pRem * baseR;
+    }
+    return [curRemEff, futureEta];
   }
 
   /** Update active stage progress and return total pipeline ETA in seconds. */
@@ -300,14 +432,18 @@ export class StageETA {
     this._lastT = t;
 
     const curRem = this._activeEta.update(completed, t);
+    this._activeTotalTicks += 1;
+    if (this._activeEta.isStalled) {
+      this._activeStalledTicks += 1;
+    }
     if (curRem === null) {
       return this._dispEta;
     }
 
     const curEl = Math.max(t - this._activeStartT, 0.0);
     const curFrac = this._activeEta.progress;
-    const futureEta = this._computeFutureEta(curEl, curFrac, curRem);
-    const rawEta = curRem + futureEta;
+    const [curRemEff, futureEta] = this._computeStageAndFuture(curEl, curFrac, curRem, true);
+    const rawEta = curRemEff + futureEta;
 
     if (this._smoothness > 0.0 && this._dispEta !== null && dt > 0.0) {
       const expected = Math.max(this._dispEta - dt, 0.0);
@@ -344,7 +480,8 @@ export class StageETA {
     }
     const curEl = Math.max(t - this._activeStartT, 0.0);
     const curFrac = this._activeEta.progress;
-    return curRem + this._computeFutureEta(curEl, curFrac, curRem);
+    const [curRemEff, futureEta] = this._computeStageAndFuture(curEl, curFrac, curRem, false);
+    return curRemEff + futureEta;
   }
 
   /** Format current total pipeline ETA using the standard smart-eta formatter. */

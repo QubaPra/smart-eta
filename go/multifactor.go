@@ -9,25 +9,35 @@ import (
 
 const (
 	// Core tuned constants (shared across all language ports).
-	mfBaseLR         = 0.35
-	mfMaxLR          = 0.85
-	mfFreshBoost     = 2.2
-	mfFreshDecay     = 25.0
-	mfStreakDecay    = 0.45
+	mfR0             = 0.04
+	mfNu             = 3.0
+	mfQBase          = 0.0012
+	mfQShift         = 0.30
+	mfVInit          = 1.8
+	mfVMin           = 0.008
+	mfVMax           = 4.0
+	mfEpsMix         = 0.06
+	mfCusumClip      = 0.70
 	mfCusumThresh    = 0.20
 	mfCusumDrift     = 0.18
-	mfCusumScale     = 1.4
+	mfCusumDecay     = 0.35
+	mfCusumDeadzone  = 0.72
+	mfCusumScale     = 1.15
 	mfCusumCap       = 4.0
-	mfRawLRClip      = 1.2
-	mfBaseErrClip    = 0.45
-	mfShiftErrClip   = 0.95
 	mfStepClip       = 1.2
-	mfPredShareW     = 0.65
-	mfDuShareW       = 0.35
 	mfMinAlpha       = 1e-6
 	mfMaxAlpha       = 1e8
-	mfStallThreshold = 2.0
+	mfDutyTau        = 40.0
 	mfMinDuty        = 0.25
+	mfStallThreshold = 2.0
+	mfLomaxAlpha     = 2.5
+	mfLomaxDenom     = 2.5
+)
+
+var (
+	mfLoTheta = math.Log(mfMinAlpha)
+	mfHiTheta = math.Log(mfMaxAlpha)
+	mfLog10   = math.Log(10.0)
 )
 
 // Validation errors returned by MultiFactorEstimator constructors and methods.
@@ -54,8 +64,9 @@ type MultiFactorOptions struct {
 // MultiFactorEstimator is a zero-dependency O(K) online ETA estimator for K
 // simultaneous cost factors (such as [bytes, files] or [text, binary, media]).
 //
-// Algorithm: Streak-CUSUM Adaptive Exponentiated Gradient in O(K) time and memory
-// with zero matrices, zero linear solvers, and built-in stall/regime-shift handling.
+// Algorithm (v1.3.0): 2-Streak Student-t Log-Space EKF (Diagonal O(K), zero
+// matrices, zero linear solvers) with strictly positive alpha_j = exp(theta_j)
+// factor costs and built-in outlier/stall/regime-shift handling.
 //
 // Instances are not safe for concurrent use without external synchronization.
 type MultiFactorEstimator struct {
@@ -68,13 +79,16 @@ type MultiFactorEstimator struct {
 	lastT       float64
 	completed   []float64
 	prevU       []float64
-	alpha       []float64
-	dimObs      []float64
+	theta       []float64
+	vDiag       []float64
 	uBuf        []float64
 	duBuf       []float64
+	alphaBuf    []float64
+	qBuf        []float64
 	initialized bool
 	activeTime  float64
 	stallTime   float64
+	dutyEma     float64
 	cusumPos    float64
 	cusumNeg    float64
 	hasDispEta  bool
@@ -158,10 +172,12 @@ func (m *MultiFactorEstimator) initState(initVals []float64, startTime float64) 
 
 	m.completed = make([]float64, k)
 	m.prevU = make([]float64, k)
-	m.alpha = make([]float64, k)
-	m.dimObs = make([]float64, k)
+	m.theta = make([]float64, k)
+	m.vDiag = make([]float64, k)
 	m.uBuf = make([]float64, k)
 	m.duBuf = make([]float64, k)
+	m.alphaBuf = make([]float64, k)
+	m.qBuf = make([]float64, k)
 
 	allDone := true
 	for j := 0; j < k; j++ {
@@ -171,8 +187,8 @@ func (m *MultiFactorEstimator) initState(initVals []float64, startTime float64) 
 		}
 		m.completed[j] = c
 		m.prevU[j] = c / m.totals[j]
-		m.alpha[j] = 10.0
-		m.dimObs[j] = 0.0
+		m.theta[j] = mfLog10
+		m.vDiag[j] = mfVInit
 		if c < m.totals[j] {
 			allDone = false
 		}
@@ -181,6 +197,7 @@ func (m *MultiFactorEstimator) initState(initVals []float64, startTime float64) 
 	m.initialized = false
 	m.activeTime = 0.0
 	m.stallTime = 0.0
+	m.dutyEma = 1.0
 	m.cusumPos = 0.0
 	m.cusumNeg = 0.0
 	m.isDone = allDone
@@ -269,7 +286,7 @@ func (m *MultiFactorEstimator) SetTotals(totals []float64) error {
 	allDone := true
 	for j := 0; j < m.k; j++ {
 		scaleRatio := newTotals[j] / m.totals[j]
-		m.alpha[j] = clamp(m.alpha[j]*scaleRatio, mfMinAlpha, mfMaxAlpha)
+		m.theta[j] = clamp(m.theta[j]+math.Log(scaleRatio), mfLoTheta, mfHiTheta)
 		m.totals[j] = newTotals[j]
 		m.prevU[j] = math.Min(m.completed[j]/m.totals[j], 1.0)
 		if m.completed[j] < m.totals[j] {
@@ -410,55 +427,75 @@ func (m *MultiFactorEstimator) UpdateAt(completed []float64, timestamp float64) 
 	m.lastT = t
 	copy(m.prevU, m.uBuf)
 
+	aDuty := 1.0 - math.Exp(-dt/mfDutyTau)
 	if duSum <= 1e-12 {
 		m.stallTime += dt
+		m.dutyEma = (1.0 - aDuty) * m.dutyEma
 		m.isStalled = m.stallTime >= mfStallThreshold
 	} else {
 		m.activeTime += dt
 		m.stallTime = 0.0
+		m.dutyEma = (1.0-aDuty)*m.dutyEma + aDuty
 		m.isStalled = false
+
 		if !m.initialized {
 			initA := clamp(dt/duSum, mfMinAlpha, mfMaxAlpha)
+			initTh := math.Log(initA)
 			for j := 0; j < m.k; j++ {
-				m.alpha[j] = initA
+				m.theta[j] = initTh
 			}
 			m.initialized = true
 		}
 
 		predDt := 0.0
 		for j := 0; j < m.k; j++ {
-			predDt += m.alpha[j] * m.duBuf[j]
+			a := math.Exp(m.theta[j])
+			m.alphaBuf[j] = a
+			predDt += a * m.duBuf[j]
 		}
 		if predDt < 1e-9 {
 			predDt = 1e-9
 		}
-		rawLogErr := math.Log(dt / predDt)
+		eT := math.Log(dt / predDt)
 
-		clippedLR := clamp(rawLogErr, -mfRawLRClip, mfRawLRClip)
-		if clippedLR > mfCusumThresh {
-			m.cusumPos = math.Min(mfCusumCap, m.cusumPos+clippedLR-mfCusumDrift)
-			m.cusumNeg *= mfStreakDecay
-		} else if clippedLR < -mfCusumThresh {
-			m.cusumNeg = math.Min(mfCusumCap, m.cusumNeg-clippedLR-mfCusumDrift)
-			m.cusumPos *= mfStreakDecay
+		// 2-Streak CUSUM gate: single outlier stays below deadzone -> shift = 0.0.
+		cLR := clamp(eT, -mfCusumClip, mfCusumClip)
+		if cLR > mfCusumThresh {
+			m.cusumPos = math.Min(mfCusumCap, m.cusumPos+cLR-mfCusumDrift)
+			m.cusumNeg *= mfCusumDecay
+		} else if cLR < -mfCusumThresh {
+			m.cusumNeg = math.Min(mfCusumCap, m.cusumNeg-cLR-mfCusumDrift)
+			m.cusumPos *= mfCusumDecay
 		} else {
-			m.cusumPos *= mfStreakDecay
-			m.cusumNeg *= mfStreakDecay
+			m.cusumPos *= mfCusumDecay
+			m.cusumNeg *= mfCusumDecay
 		}
 
-		shift := math.Min(1.0, math.Max(m.cusumPos, m.cusumNeg)/mfCusumScale)
-		clipVal := mfBaseErrClip + mfShiftErrClip*shift
-		logErr := clamp(rawLogErr, -clipVal, clipVal)
-		lr := mfBaseLR + (mfMaxLR-mfBaseLR)*shift
+		peakC := math.Max(m.cusumPos, m.cusumNeg)
+		shift := clamp((peakC-mfCusumDeadzone)/mfCusumScale, 0.0, 1.0)
 
+		hq := 0.0
 		for j := 0; j < m.k; j++ {
-			predShare := (m.alpha[j] * m.duBuf[j]) / predDt
-			duShare := m.duBuf[j] / duSum
-			share := mfPredShareW*predShare + mfDuShareW*duShare
-			freshMult := 1.0 + (mfFreshBoost-1.0)/(1.0+m.dimObs[j]*mfFreshDecay)
-			step := clamp(lr*logErr*share*freshMult, -mfStepClip, mfStepClip)
-			m.alpha[j] = clamp(m.alpha[j]*math.Exp(step), mfMinAlpha, mfMaxAlpha)
-			m.dimObs[j] += m.duBuf[j]
+			hj := (1.0-mfEpsMix)*((m.alphaBuf[j]*m.duBuf[j])/predDt) + mfEpsMix*(m.duBuf[j]/duSum)
+			vj := math.Min(mfVMax, m.vDiag[j]+mfQBase*hj+mfQShift*shift)
+			m.vDiag[j] = vj
+			qj := vj * hj
+			m.qBuf[j] = qj
+			hq += hj * qj
+		}
+
+		s0 := hq + mfR0
+		wRob := math.Pow((mfNu+1.0)/(mfNu+(eT*eT)/math.Max(s0, 1e-9)), 1.0-shift)
+		rEff := mfR0 / math.Max(wRob, 0.015)
+
+		sTot := hq + rEff
+		if sTot > 1e-12 {
+			for j := 0; j < m.k; j++ {
+				kGain := m.qBuf[j] / sTot
+				step := clamp(kGain*eT, -mfStepClip, mfStepClip)
+				m.theta[j] = clamp(m.theta[j]+step, mfLoTheta, mfHiTheta)
+				m.vDiag[j] = clamp(m.vDiag[j]-(m.qBuf[j]*m.qBuf[j])/sTot, mfVMin, mfVMax)
+			}
 		}
 	}
 
@@ -472,12 +509,11 @@ func (m *MultiFactorEstimator) UpdateAt(completed []float64, timestamp float64) 
 		if remU < 0.0 {
 			remU = 0.0
 		}
-		rawEta += m.alpha[j] * remU
+		rawEta += math.Exp(m.theta[j]) * remU
 	}
-	elapsed := t - m.startTime
-	if m.stallTime > 0.0 && m.activeTime > 0.5 && elapsed > 0.0 {
-		duty := math.Max(m.activeTime/elapsed, mfMinDuty)
-		rawEta /= duty
+	rawEta /= math.Max(m.dutyEma, mfMinDuty)
+	if m.stallTime >= mfStallThreshold {
+		rawEta += (mfLomaxAlpha + m.stallTime) / mfLomaxDenom
 	}
 
 	m.hasRawEta = true
@@ -578,10 +614,12 @@ func (m *MultiFactorEstimator) Elapsed() float64 {
 	return math.Max(m.lastT-m.startTime, 0.0)
 }
 
-// Weights returns a copy of the current estimated total seconds per full dimension (alpha vector).
+// Weights returns a copy of the current estimated total seconds per full dimension (alpha = exp(theta) vector).
 func (m *MultiFactorEstimator) Weights() []float64 {
 	out := make([]float64, m.k)
-	copy(out, m.alpha)
+	for j := 0; j < m.k; j++ {
+		out[j] = math.Exp(m.theta[j])
+	}
 	return out
 }
 

@@ -10,12 +10,17 @@ import (
 const (
 	// Core tuned constants (shared across all language ports).
 	stMinRatio          = 1e-4
-	stCurStageFracSec   = 0.12
-	stCurStageWeightMul = 1.15
-	stMultiKappaBase    = 0.12
-	stMultiKappaVarMul  = 3.5
-	stSingleKappaBase   = 0.45
-	stSingleKappaLogMul = 0.35
+	stColdPriorFrac     = 0.20
+	stColdPriorTau      = 0.05
+	stCurWeightHalf     = 0.08
+	stMinStallWeight    = 0.25
+	stSecCurFrac        = 0.06
+	stSecWarmupRatio    = 1.6
+	stSecWarmupWeight   = 0.20
+	stSingleSigmaBase   = 0.50
+	stSingleSigmaLogMul = 0.40
+	stFwScale           = 0.40
+	stFwSigCap          = 0.60
 	stWarmupRatio       = 1.5
 	stEmaAlpha          = 0.45
 	stWarmupLiveFrac    = 0.25
@@ -23,6 +28,9 @@ const (
 	stWarmupLiveCap     = 0.85
 	stWeightCurFrac     = 0.20
 	stWeightCurMul      = 0.30
+	stDriftShrinkC      = 2.5
+	stDriftMin          = -0.04
+	stDriftMax          = 0.05
 )
 
 // Validation errors returned by StageEstimator constructors and methods.
@@ -46,11 +54,11 @@ type StageOptions struct {
 }
 
 // StageEstimator is a zero-dependency ETA estimator for multi-stage pipelines
-// and ML epochs (Consistency-Gated Empirical Bayes).
+// and ML epochs (Pure James-Stein SNR + Fenton-Wilkinson + shrunken drift).
 //
 // It combines per-stage Estimator tracking (handling stalls, bursts, and speed
-// drops inside the active stage) with consistency-gated Empirical Bayes scaling
-// for future stages.
+// drops inside the active stage) with Pure James-Stein Empirical Bayes scaling
+// and Fenton-Wilkinson sum correction for future stages.
 //
 // Instances are not safe for concurrent use without external synchronization.
 type StageEstimator struct {
@@ -59,21 +67,27 @@ type StageEstimator struct {
 	priorsAreSeconds bool
 	smoothness       float64
 
-	origin          time.Time
-	clockBase       float64
-	activeIdx       int
-	activeEta       *Estimator
-	activeStartT    float64
-	stageCompleted  []bool
-	stageDurations  []*float64
-	completedRatios []float64
-	hasDispEta      bool
-	dispEta         float64
-	hasLastT        bool
-	lastT           float64
-	hasPaused       bool
-	pausedAt        float64
-	pausedTotal     float64
+	origin             time.Time
+	clockBase          float64
+	activeIdx          int
+	activeEta          *Estimator
+	activeStartT       float64
+	activeStalledTicks int
+	activeTotalTicks   int
+	stageCompleted     []bool
+	stageDurations     []*float64
+	completedRatios    []float64
+	completedLogRatios []float64
+	completedWeights   []float64
+	completedIndices   []int
+	lastScale          float64
+	hasDispEta         bool
+	dispEta            float64
+	hasLastT           bool
+	lastT              float64
+	hasPaused          bool
+	pausedAt           float64
+	pausedTotal        float64
 }
 
 // NewStage creates a new StageEstimator for a pipeline with the given stage priors.
@@ -112,18 +126,22 @@ func NewStage(priors []float64, opts ...StageOptions) (*StageEstimator, error) {
 
 	m := len(parsed)
 	return &StageEstimator{
-		priors:           parsed,
-		m:                m,
-		priorsAreSeconds: opt.PriorsAreSeconds,
-		smoothness:       normalizeZero(opt.Smoothness),
-		origin:           time.Now(),
-		clockBase:        clockBase,
-		activeIdx:        -1,
-		stageCompleted:   make([]bool, m),
-		stageDurations:   make([]*float64, m),
-		completedRatios:  make([]float64, 0, m),
-		hasLastT:         hasLastT,
-		lastT:            lastT,
+		priors:             parsed,
+		m:                  m,
+		priorsAreSeconds:   opt.PriorsAreSeconds,
+		smoothness:         normalizeZero(opt.Smoothness),
+		origin:             time.Now(),
+		clockBase:          clockBase,
+		activeIdx:          -1,
+		stageCompleted:     make([]bool, m),
+		stageDurations:     make([]*float64, m),
+		completedRatios:    make([]float64, 0, m),
+		completedLogRatios: make([]float64, 0, m),
+		completedWeights:   make([]float64, 0, m),
+		completedIndices:   make([]int, 0, m),
+		lastScale:          1.0,
+		hasLastT:           hasLastT,
+		lastT:              lastT,
 	}, nil
 }
 
@@ -210,11 +228,22 @@ func (s *StageEstimator) FinishStageAt(timestamp float64) error {
 		d := dur
 		s.stageDurations[idx] = &d
 		if dur > 0.0 {
-			s.completedRatios = append(s.completedRatios, dur/s.priors[idx])
+			rDone := dur / s.priors[idx]
+			totTicks := s.activeTotalTicks
+			if totTicks < 1 {
+				totTicks = 1
+			}
+			rho := 1.0 - (float64(s.activeStalledTicks) / float64(totTicks))
+			s.completedRatios = append(s.completedRatios, rDone)
+			s.completedLogRatios = append(s.completedLogRatios, math.Log(math.Max(rDone, stMinRatio)))
+			s.completedWeights = append(s.completedWeights, math.Max(stMinStallWeight, rho*rho))
+			s.completedIndices = append(s.completedIndices, idx)
 		}
 	}
 	s.activeEta = nil
 	s.activeIdx = -1
+	s.activeStalledTicks = 0
+	s.activeTotalTicks = 0
 	s.hasLastT = true
 	s.lastT = t
 	if s.IsDone() {
@@ -260,6 +289,8 @@ func (s *StageEstimator) StartStageAt(index int, total, timestamp float64, initi
 	}
 	s.activeIdx = index
 	s.activeStartT = t
+	s.activeStalledTicks = 0
+	s.activeTotalTicks = 0
 	s.activeEta = active
 	s.hasLastT = true
 	s.lastT = t
@@ -275,96 +306,204 @@ func (s *StageEstimator) SetStageTotal(total float64) error {
 	return err
 }
 
-func (s *StageEstimator) computeFutureETA(curEl, curFrac, curRem float64) float64 {
-	remPriors := 0.0
+func (s *StageEstimator) computeStageAndFuture(curEl, curFrac, curRem float64, mutateScale bool) (float64, float64) {
+	curP := s.priors[s.activeIdx]
+
+	// Cold-start prior ONLY when priorsAreSeconds is true.
+	curRemEff := curRem
+	if s.priorsAreSeconds && curFrac < stColdPriorFrac {
+		priorCurRem := math.Max(curP*s.lastScale-curEl, 0.0)
+		lamCold := math.Exp(-curFrac / stColdPriorTau)
+		curRemEff = (1.0-lamCold)*curRem + lamCold*priorCurRem
+	}
+
+	remList := make([]float64, 0, s.m)
+	pRem := 0.0
 	for j := 0; j < s.m; j++ {
 		if j != s.activeIdx && !s.stageCompleted[j] {
-			remPriors += s.priors[j]
+			remList = append(remList, s.priors[j])
+			pRem += s.priors[j]
 		}
 	}
-	if remPriors <= 0.0 {
-		return 0.0
+	if pRem <= 0.0 {
+		return curRemEff, 0.0
 	}
 
-	curP := s.priors[s.activeIdx]
-	curRatio := (curEl + curRem) / curP
+	curRatio := math.Max((curEl+curRemEff)/curP, stMinRatio)
+	totTicks := s.activeTotalTicks
+	if totTicks < 1 {
+		totTicks = 1
+	}
+	curRho := 1.0 - (float64(s.activeStalledTicks) / float64(totTicks))
+	wCurBase := (curFrac * curFrac) / (curFrac*curFrac + stCurWeightHalf)
+	wCur := wCurBase * math.Max(stMinStallWeight, curRho*curRho)
 
 	if s.priorsAreSeconds {
-		nComp := len(s.completedRatios)
-		includeCur := curFrac > stCurStageFracSec
-		nTotal := nComp
-		if includeCur {
-			nTotal++
+		nComp := len(s.completedLogRatios)
+		capN := nComp
+		if curFrac > stSecCurFrac {
+			capN++
 		}
-		if nTotal == 0 {
-			return remPriors
+		ys := make([]float64, nComp, capN)
+		ws := make([]float64, nComp, capN)
+		copy(ys, s.completedLogRatios)
+		copy(ws, s.completedWeights)
+		if len(s.completedRatios) >= 2 && s.completedRatios[0] > stSecWarmupRatio*s.completedRatios[1] {
+			ws[0] = math.Min(ws[0], stSecWarmupWeight)
 		}
-
-		logVals := make([]float64, 0, nTotal)
-		weights := make([]float64, 0, nTotal)
-		wTot := 0.0
-		wLogSum := 0.0
-		for _, r := range s.completedRatios {
-			lv := math.Log(math.Max(r, stMinRatio))
-			logVals = append(logVals, lv)
-			weights = append(weights, 1.0)
-			wTot += 1.0
-			wLogSum += lv
-		}
-		if includeCur {
-			lv := math.Log(math.Max(curRatio, stMinRatio))
-			w := math.Min(1.0, curFrac*stCurStageWeightMul)
-			logVals = append(logVals, lv)
-			weights = append(weights, w)
-			wTot += w
-			wLogSum += w * lv
+		if curFrac > stSecCurFrac {
+			ys = append(ys, math.Log(curRatio))
+			ws = append(ws, wCur)
 		}
 
-		logMean := wLogSum / wTot
-		var effKappa float64
-		if len(logVals) >= 2 {
-			varSum := 0.0
-			for i := range logVals {
-				diff := logVals[i] - logMean
-				varSum += weights[i] * diff * diff
-			}
-			variance := varSum / wTot
-			effKappa = stMultiKappaBase + stMultiKappaVarMul*variance
+		wSum := 0.0
+		for _, w := range ws {
+			wSum += w
+		}
+		var scale float64
+		if wSum <= 1e-6 {
+			scale = 1.0
 		} else {
-			effKappa = stSingleKappaBase + stSingleKappaLogMul*math.Abs(logMean)
-		}
-		scale := math.Exp((wTot * logMean) / (wTot + effKappa))
-		return remPriors * scale
-	}
-
-	// Relative weights mode (no prior seconds, e.g. ML epochs).
-	var scale float64
-	if len(s.completedRatios) == 0 {
-		scale = curRatio
-	} else {
-		emaR := s.completedRatios[0]
-		for j := 1; j < len(s.completedRatios); j++ {
-			r := s.completedRatios[j]
-			if j == 1 && s.completedRatios[0] > stWarmupRatio*r {
-				emaR = r
+			wySum := 0.0
+			wSq := 0.0
+			for i := range ys {
+				wySum += ws[i] * ys[i]
+				wSq += ws[i] * ws[i]
+			}
+			yBar := wySum / wSum
+			nEff := (wSum * wSum) / math.Max(wSq, 1e-9)
+			var sY2, sigmaBar2 float64
+			if nEff >= 1.5 && len(ys) >= 2 {
+				denom := math.Max(wSum-wSq/wSum, 0.5)
+				varSum := 0.0
+				for i := range ys {
+					diff := ys[i] - yBar
+					varSum += ws[i] * diff * diff
+				}
+				sY2 = varSum / denom
+				sigmaBar2 = sY2 / wSum
 			} else {
-				emaR = (1.0-stEmaAlpha)*emaR + stEmaAlpha*r
+				sY2 = 0.15
+				sigmaBar2 = stSingleSigmaBase + stSingleSigmaLogMul*math.Abs(yBar)
 			}
+
+			tau2 := math.Max(0.0, yBar*yBar-sigmaBar2)
+			muEB := 0.0
+			if tau2+sigmaBar2 > 1e-9 {
+				muEB = (tau2 / (tau2 + sigmaBar2)) * yBar
+			}
+
+			deltaFW := 0.0
+			if len(remList) >= 2 && sY2 > 1e-4 && nEff >= 1.5 {
+				pSqSum := 0.0
+				for _, p := range remList {
+					pSqSum += p * p
+				}
+				hRem := pSqSum / (pRem * pRem)
+				sigCap := math.Min(sY2, stFwSigCap)
+				deltaFW = stFwScale * (0.5*sigCap - 0.5*math.Log(1.0+hRem*(math.Exp(sigCap)-1.0)))
+			}
+			scale = math.Exp(muEB + deltaFW)
 		}
 
-		if len(s.completedRatios) == 1 &&
-			curFrac > stWarmupLiveFrac &&
-			s.completedRatios[0] > stWarmupRatio*curRatio {
-			wCur := math.Min(stWarmupLiveCap, curFrac*stWarmupLiveMul)
-			scale = (1.0-wCur)*emaR + wCur*curRatio
-		} else if curFrac > stWeightCurFrac {
-			wCur := stWeightCurMul * curFrac
-			scale = (1.0-wCur)*emaR + wCur*curRatio
-		} else {
-			scale = emaR
+		if mutateScale {
+			s.lastScale = scale
+		}
+		return curRemEff, pRem * scale
+	}
+
+	// Relative weights mode (ML epochs / equal weights).
+	if len(s.completedRatios) == 0 {
+		scale := curRatio
+		if mutateScale {
+			s.lastScale = scale
+		}
+		return curRemEff, pRem * scale
+	}
+
+	startK := 0
+	if len(s.completedRatios) >= 2 && s.completedRatios[0] > stWarmupRatio*s.completedRatios[1] {
+		startK = 1
+	}
+	effR := s.completedRatios[startK:]
+	effY := s.completedLogRatios[startK:]
+	effIdx := s.completedIndices[startK:]
+
+	emaR := effR[0]
+	for j := 1; j < len(effR); j++ {
+		emaR = (1.0-stEmaAlpha)*emaR + stEmaAlpha*effR[j]
+	}
+
+	var baseR float64
+	if len(s.completedRatios) == 1 &&
+		curFrac > stWarmupLiveFrac &&
+		s.completedRatios[0] > stWarmupRatio*curRatio {
+		wB := math.Min(stWarmupLiveCap, curFrac*stWarmupLiveMul)
+		baseR = (1.0-wB)*emaR + wB*curRatio
+	} else if curFrac > stWeightCurFrac {
+		wB := stWeightCurMul * curFrac
+		baseR = (1.0-wB)*emaR + wB*curRatio
+	} else {
+		baseR = emaR
+	}
+
+	// Shrunken linear drift for thermal throttling in ML epochs.
+	bEff := 0.0
+	nEffY := len(effY)
+	if nEffY >= 3 {
+		xSum := 0.0
+		ySum := 0.0
+		for i := 0; i < nEffY; i++ {
+			xSum += float64(effIdx[i])
+			ySum += effY[i]
+		}
+		xm := xSum / float64(nEffY)
+		ym := ySum / float64(nEffY)
+		sxx := 0.0
+		for i := 0; i < nEffY; i++ {
+			dx := float64(effIdx[i]) - xm
+			sxx += dx * dx
+		}
+		if sxx > 0.5 {
+			sxy := 0.0
+			for i := 0; i < nEffY; i++ {
+				sxy += (float64(effIdx[i]) - xm) * (effY[i] - ym)
+			}
+			bHat := sxy / sxx
+			sse := 0.0
+			for i := 0; i < nEffY; i++ {
+				res := effY[i] - (ym + bHat*(float64(effIdx[i])-xm))
+				sse += res * res
+			}
+			dof := nEffY - 2
+			if dof < 1 {
+				dof = 1
+			}
+			s2 := sse / float64(dof)
+			seB := math.Sqrt(math.Max(s2/sxx, 1e-8))
+			tStat := math.Abs(bHat) / math.Max(seB, 1e-3)
+			shrink := math.Max(0.0, 1.0-stDriftShrinkC/math.Max(tStat*tStat, 1e-6))
+			bEff = clamp(bHat*shrink, stDriftMin, stDriftMax)
 		}
 	}
-	return remPriors * scale
+
+	if mutateScale {
+		s.lastScale = baseR
+	}
+
+	var futureEta float64
+	if math.Abs(bEff) > 1e-4 {
+		for idx, pr := range remList {
+			stepI := idx + 1
+			if stepI > 10 {
+				stepI = 10
+			}
+			futureEta += pr * baseR * math.Exp(bEff*float64(stepI))
+		}
+	} else {
+		futureEta = pRem * baseR
+	}
+	return curRemEff, futureEta
 }
 
 // Update records active stage progress using the internal monotonic clock
@@ -391,6 +530,10 @@ func (s *StageEstimator) UpdateAt(completed, timestamp float64) (float64, bool, 
 	s.lastT = t
 
 	curRem, ok := s.activeEta.UpdateAt(completed, t)
+	s.activeTotalTicks++
+	if s.activeEta.IsStalled() {
+		s.activeStalledTicks++
+	}
 	if !ok {
 		eta, hasEta := s.ETASeconds()
 		return eta, hasEta, nil
@@ -398,8 +541,8 @@ func (s *StageEstimator) UpdateAt(completed, timestamp float64) (float64, bool, 
 
 	curEl := math.Max(t-s.activeStartT, 0.0)
 	curFrac := s.activeEta.Progress()
-	futureEta := s.computeFutureETA(curEl, curFrac, curRem)
-	rawEta := curRem + futureEta
+	curRemEff, futureEta := s.computeStageAndFuture(curEl, curFrac, curRem, true)
+	rawEta := curRemEff + futureEta
 
 	if s.smoothness > 0.0 && s.hasDispEta && dt > 0.0 {
 		expected := math.Max(s.dispEta-dt, 0.0)
@@ -453,7 +596,8 @@ func (s *StageEstimator) PredictAt(timestamp float64) (float64, bool) {
 	}
 	curEl := math.Max(t-s.activeStartT, 0.0)
 	curFrac := s.activeEta.Progress()
-	return curRem + s.computeFutureETA(curEl, curFrac, curRem), true
+	curRemEff, futureEta := s.computeStageAndFuture(curEl, curFrac, curRem, false)
+	return curRemEff + futureEta, true
 }
 
 // FormatETA formats the current total pipeline ETA using the standard smart-eta formatter.

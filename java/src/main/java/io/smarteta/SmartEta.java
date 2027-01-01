@@ -41,6 +41,33 @@ public final class SmartEta {
     private static final double STALL_BETA = 2.1296;
     private static final double STALL_DUTY_WEIGHT = 0.2832;
     private static final double JENSEN_BOOST = 0.0384;
+    private static final double UNC_Q_UP_INIT = 1.282 * 1.25;
+    private static final double UNC_Q_LO_INIT = 1.282 * 2.00;
+    private static final double UNC_ACI_GAMMA_S = 0.12;
+    private static final double UNC_ACI_GAMMA_M = 0.15;
+    private static final double LOMAX_P10_MULT = Math.pow(1.0 - 0.10, -1.0 / STALL_BETA) - 1.0;
+    private static final double LOMAX_P90_MULT = Math.pow(1.0 - 0.90, -1.0 / STALL_BETA) - 1.0;
+
+    private static double ouPhi(double x) {
+        if (x < 1e-3) {
+            return 1.0 - 0.5 * x + (x * x) / 6.0;
+        }
+        if (x > 40.0) {
+            return 1.0 / x;
+        }
+        return (1.0 - Math.exp(-x)) / x;
+    }
+
+    private static double ouG(double x) {
+        if (x < 0.02) {
+            return (2.0 / 3.0) * x - 0.5 * x * x + (7.0 / 30.0) * x * x * x;
+        }
+        if (x > 35.0) {
+            return (2.0 * x - 3.0) / (x * x);
+        }
+        double ex = Math.exp(-x);
+        return (2.0 * x - 3.0 + 4.0 * ex - ex * ex) / (x * x);
+    }
 
     /** Optional configuration for {@link SmartEta}. */
     public static final class Options {
@@ -89,6 +116,8 @@ public final class SmartEta {
         public final boolean stalled;
         public final boolean finished;
         public final String etaFormatted;
+        public final Double etaP10;
+        public final Double etaP90;
 
         public Snapshot(
                 double completed,
@@ -101,6 +130,23 @@ public final class SmartEta {
                 boolean stalled,
                 boolean finished,
                 String etaFormatted) {
+            this(completed, total, remaining, progress, elapsedSeconds,
+                    etaSeconds, speed, stalled, finished, etaFormatted, null, null);
+        }
+
+        public Snapshot(
+                double completed,
+                double total,
+                double remaining,
+                double progress,
+                double elapsedSeconds,
+                Double etaSeconds,
+                Double speed,
+                boolean stalled,
+                boolean finished,
+                String etaFormatted,
+                Double etaP10,
+                Double etaP90) {
             this.completed = completed;
             this.total = total;
             this.remaining = remaining;
@@ -111,6 +157,8 @@ public final class SmartEta {
             this.stalled = stalled;
             this.finished = finished;
             this.etaFormatted = etaFormatted != null ? etaFormatted : "--:--";
+            this.etaP10 = etaP10;
+            this.etaP90 = etaP90;
         }
 
         @Override
@@ -127,14 +175,16 @@ public final class SmartEta {
                     && finished == s.finished
                     && Objects.equals(etaSeconds, s.etaSeconds)
                     && Objects.equals(speed, s.speed)
-                    && Objects.equals(etaFormatted, s.etaFormatted);
+                    && Objects.equals(etaFormatted, s.etaFormatted)
+                    && Objects.equals(etaP10, s.etaP10)
+                    && Objects.equals(etaP90, s.etaP90);
         }
 
         @Override
         public int hashCode() {
             return Objects.hash(
                     completed, total, remaining, progress, elapsedSeconds,
-                    etaSeconds, speed, stalled, finished, etaFormatted);
+                    etaSeconds, speed, stalled, finished, etaFormatted, etaP10, etaP90);
         }
 
         @Override
@@ -199,6 +249,28 @@ public final class SmartEta {
     private double lowFlowT0;
     private double lowFlowVEma;
     private double lowFlowVVar;
+
+    private double etaP10 = Double.NaN;
+    private double etaP90 = Double.NaN;
+    private double uncBDc;
+    private double uncBDt;
+    private double uncMuX;
+    private double uncPrevXb;
+    private boolean uncHasXb;
+    private double uncSigX2;
+    private double uncSigDiff2;
+    private double uncNB;
+    private double uncTheta;
+    private double uncQUp;
+    private double uncQLo;
+    private double uncSlotST = Double.NaN;
+    private double uncSlotSC;
+    private double uncSlotSV;
+    private double uncSlotSSig;
+    private double uncSlotMT = Double.NaN;
+    private double uncSlotMC;
+    private double uncSlotMV;
+    private double uncSlotMSig;
 
     /** Create a new estimator with default options (maximum accuracy, smoothness = 0). */
     public SmartEta(double total) {
@@ -315,6 +387,28 @@ public final class SmartEta {
         this.completed = initC;
         this.elapsedSeconds = 0.0;
         this.estimatedSpeed = Double.NaN;
+        this.etaP10 = initEta;
+        this.etaP90 = initEta;
+
+        this.uncBDc = 0.0;
+        this.uncBDt = 0.0;
+        this.uncMuX = 0.0;
+        this.uncPrevXb = 0.0;
+        this.uncHasXb = false;
+        this.uncSigX2 = 0.12;
+        this.uncSigDiff2 = 0.015;
+        this.uncNB = 0.0;
+        this.uncTheta = 0.05;
+        this.uncQUp = UNC_Q_UP_INIT;
+        this.uncQLo = UNC_Q_LO_INIT;
+        this.uncSlotST = Double.NaN;
+        this.uncSlotSC = 0.0;
+        this.uncSlotSV = 0.0;
+        this.uncSlotSSig = 0.06;
+        this.uncSlotMT = Double.NaN;
+        this.uncSlotMC = 0.0;
+        this.uncSlotMV = 0.0;
+        this.uncSlotMSig = 0.06;
     }
 
     /** Dynamically update total mid-run without resetting learned speed. */
@@ -330,6 +424,8 @@ public final class SmartEta {
             baseEta = 0.0;
             smoothTEnd = lastT;
             etaSeconds = 0.0;
+            etaP10 = 0.0;
+            etaP90 = 0.0;
             return 0.0;
         }
 
@@ -339,6 +435,7 @@ public final class SmartEta {
                 baseEta = eta;
                 smoothTEnd = lastT + eta;
                 etaSeconds = eta;
+                computeUncertaintyBounds(eta);
                 return eta;
             }
         }
@@ -363,6 +460,8 @@ public final class SmartEta {
         lastActiveT += pauseDur;
         lowFlowT0 += pauseDur;
         if (!Double.isNaN(smoothTEnd)) smoothTEnd += pauseDur;
+        if (!Double.isNaN(uncSlotST)) uncSlotST += pauseDur;
+        if (!Double.isNaN(uncSlotMT)) uncSlotMT += pauseDur;
         pausedAt = Double.NaN;
     }
 
@@ -449,6 +548,8 @@ public final class SmartEta {
             smoothTEnd = lastT;
             baseEta = 0.0;
             etaSeconds = 0.0;
+            etaP10 = 0.0;
+            etaP90 = 0.0;
             return 0.0;
         }
 
@@ -601,6 +702,8 @@ public final class SmartEta {
             smoothTEnd = Double.NaN;
             baseEta = Double.NaN;
             etaSeconds = Double.NaN;
+            etaP10 = Double.NaN;
+            etaP90 = Double.NaN;
             return Double.NaN;
         }
 
@@ -686,6 +789,8 @@ public final class SmartEta {
                 smoothTEnd = Double.NaN;
                 baseEta = Double.NaN;
                 etaSeconds = Double.NaN;
+                etaP10 = Double.NaN;
+                etaP90 = Double.NaN;
                 estimatedSpeed = Double.NaN;
                 return Double.NaN;
             }
@@ -697,13 +802,117 @@ public final class SmartEta {
             smoothTEnd = Double.NaN;
             baseEta = Double.NaN;
             etaSeconds = Double.NaN;
+            etaP10 = Double.NaN;
+            etaP90 = Double.NaN;
             return Double.NaN;
         }
 
         double etaOut = applyDisplaySmoothing(rawEta, timestamp, dt);
         baseEta = etaOut;
         etaSeconds = etaOut;
+        updateUncertainty(timestamp, c, dc, dt, remaining, etaOut);
         return etaOut;
+    }
+
+    private double computeUncertaintyBounds(double etaVal) {
+        double el = elapsedSeconds > 0.5 ? elapsedSeconds : 0.5;
+        double hVal = etaVal > 0.5 ? etaVal : 0.5;
+        double sigCap = Math.min(Math.max(uncSigX2, 0.02), 2.0);
+        double xH = uncTheta * hVal;
+        double varPath = sigCap * ouG(xH);
+        double phiH = ouPhi(xH);
+        double oneMinusPhi = 1.0 - phiH;
+        double varMean = (oneMinusPhi * oneMinusPhi) * (2.0 * sigCap / (uncTheta * el + 1.5));
+        double varEarly = 0.08 * Math.exp(-el / 12.0);
+        double sigEta = Math.sqrt(Math.max(varPath + varMean + varEarly, 0.0025));
+
+        if (stalled) {
+            double stD = stallDur;
+            double stP10 = (STALL_ALPHA + stD) * LOMAX_P10_MULT;
+            double stP90 = (STALL_ALPHA + stD) * LOMAX_P90_MULT;
+            double remStall = (STALL_ALPHA + stD) / Math.max(STALL_BETA - 1.0, 0.25);
+            double baseTr = Math.max(etaVal - remStall, 0.0);
+            etaP10 = baseTr * Math.exp(-uncQLo * sigEta) + stP10;
+            etaP90 = baseTr * Math.exp(uncQUp * sigEta) + stP90;
+        } else {
+            etaP10 = etaVal * Math.exp(-uncQLo * sigEta);
+            etaP90 = Math.min(etaVal * Math.exp(uncQUp * sigEta), 5.0 * etaVal + 60.0);
+        }
+        return sigEta;
+    }
+
+    private void updateUncertainty(
+            double t, double c, double dc, double dt, double remaining, double etaOut) {
+        if (dt > 0.0 && dc > 0.0 && !stalled) {
+            uncBDc += dc;
+            uncBDt += dt;
+            if (uncBDt >= 1.0) {
+                double vb = uncBDc / uncBDt;
+                double xb = Math.log(vb > EPS ? vb : EPS);
+                double aMu = 1.0 - Math.exp(-uncBDt / 60.0);
+                if (!uncHasXb) {
+                    uncMuX = xb;
+                    uncHasXb = true;
+                } else {
+                    double dx = xb - uncMuX;
+                    uncMuX += aMu * dx;
+                    uncSigX2 = (1.0 - aMu) * uncSigX2 + aMu * Math.min(dx * dx, 4.0);
+                    double ddx = xb - uncPrevXb;
+                    uncSigDiff2 = (1.0 - aMu) * uncSigDiff2 + aMu * Math.min((ddx * ddx) / uncBDt, 6.0);
+                    uncNB += 1.0;
+                    double thRaw = uncSigDiff2 / (2.0 * Math.max(uncSigX2, 0.02));
+                    uncTheta = Math.max(0.004, Math.min(0.80, (uncNB * thRaw + 8.0 * 0.05) / (uncNB + 8.0)));
+                }
+                uncPrevXb = xb;
+                uncBDc = 0.0;
+                uncBDt = 0.0;
+            }
+        }
+
+        double sigEta = computeUncertaintyBounds(etaOut);
+        double vPred = Math.max(remaining / Math.max(etaOut, 1e-6), EPS);
+        double sigSlot = sigEta > 0.06 ? sigEta : 0.06;
+
+        // 2-slot O(1) Adaptive Conformal Inference (3s & 15s)
+        if (Double.isNaN(uncSlotST)) {
+            uncSlotST = t;
+            uncSlotSC = c;
+            uncSlotSV = vPred;
+            uncSlotSSig = sigSlot;
+        } else if (t - uncSlotST >= 3.0) {
+            double vReal = (c - uncSlotSC) / (t - uncSlotST);
+            if (vReal > EPS) {
+                double zS = Math.log(uncSlotSV / vReal) / uncSlotSSig;
+                uncQUp = Math.max(0.70, Math.min(3.8,
+                        uncQUp + UNC_ACI_GAMMA_S * ((zS > uncQUp ? 1.0 : 0.0) - 0.10)));
+                uncQLo = Math.max(0.70, Math.min(3.8,
+                        uncQLo + UNC_ACI_GAMMA_S * (((-zS) > uncQLo ? 1.0 : 0.0) - 0.10)));
+            }
+            uncSlotST = t;
+            uncSlotSC = c;
+            uncSlotSV = vPred;
+            uncSlotSSig = sigSlot;
+        }
+
+        if (Double.isNaN(uncSlotMT)) {
+            uncSlotMT = t;
+            uncSlotMC = c;
+            uncSlotMV = vPred;
+            uncSlotMSig = sigSlot;
+        } else if (t - uncSlotMT >= 15.0) {
+            double vReal = (c - uncSlotMC) / (t - uncSlotMT);
+            if (vReal > EPS) {
+                double zM = Math.log(uncSlotMV / vReal) / uncSlotMSig;
+                uncQUp = Math.max(0.70, Math.min(3.8,
+                        uncQUp + UNC_ACI_GAMMA_M * ((zM > uncQUp ? 1.0 : 0.0) - 0.10)));
+                uncQLo = Math.max(0.70, Math.min(3.8,
+                        uncQLo + UNC_ACI_GAMMA_M * (((-zM) > uncQLo ? 1.0 : 0.0) - 0.10)));
+            }
+            uncSlotMT = t;
+            uncSlotMC = c;
+            uncSlotMV = vPred;
+            uncSlotMSig = sigSlot;
+        }
     }
 
     public double getTotal() { return total; }
@@ -712,6 +921,17 @@ public final class SmartEta {
     public double getProgress() { return total <= 0.0 ? 1.0 : clamp(completed / total, 0.0, 1.0); }
     public double getElapsedSeconds() { return elapsedSeconds; }
     public Double getEtaSeconds() { return Double.isNaN(etaSeconds) ? null : etaSeconds; }
+    public Double getEtaP10() { return Double.isNaN(etaP10) ? null : etaP10; }
+    public Double getEtaP90() { return Double.isNaN(etaP90) ? null : etaP90; }
+
+    /** Return calibrated {@code [etaP10, etaP90]} uncertainty interval in seconds, or {@code null}. */
+    public double[] getEtaBounds() {
+        if (Double.isNaN(etaP10) || Double.isNaN(etaP90)) {
+            return null;
+        }
+        return new double[]{etaP10, etaP90};
+    }
+
     public Double getEstimatedSpeed() { return Double.isNaN(estimatedSpeed) ? null : estimatedSpeed; }
     public boolean isStalled() { return stalled; }
     public boolean isFinished() { return total <= 0.0 || completed >= total; }
@@ -742,12 +962,22 @@ public final class SmartEta {
                 getEstimatedSpeed(),
                 stalled,
                 isFinished(),
-                formatEta());
+                formatEta(),
+                getEtaP10(),
+                getEtaP90());
     }
 
     /** Format current ETA (locale-independent, exact 1:1 parity across all languages). */
     public String formatEta() {
         return formatEta(getEtaSeconds());
+    }
+
+    /** Format calibrated (etaP10, etaP90) interval (e.g. {@code "1m 15s - 2m 10s"}). */
+    public String formatEtaRange() {
+        if (Double.isNaN(etaP10) || Double.isNaN(etaP90)) {
+            return "--:--";
+        }
+        return formatEtaRange(etaP10, etaP90);
     }
 
     /** Format current estimated speed (locale-independent, e.g. {@code "42.5 MB/s"}). */
@@ -791,6 +1021,27 @@ public final class SmartEta {
         long days = hrs / 24L;
         long remH = hrs % 24L;
         return String.format(Locale.ROOT, "%dd %02dh", days, remH);
+    }
+
+    /** Format calibrated ETA bounds (seconds) into a concise range string. */
+    public static String formatEtaRange(double low, double high) {
+        if (!Double.isFinite(low) || !Double.isFinite(high)) {
+            return "--:--";
+        }
+        String sLo = formatEta(low);
+        String sHi = formatEta(high);
+        if (sLo.equals(sHi)) {
+            return sLo;
+        }
+        return sLo + " - " + sHi;
+    }
+
+    /** Format calibrated nullable ETA bounds (seconds) into a concise range string. */
+    public static String formatEtaRange(Double low, Double high) {
+        if (low == null || high == null) {
+            return "--:--";
+        }
+        return formatEtaRange(low.doubleValue(), high.doubleValue());
     }
 
     /** Format a speed value (units/sec) into a human-readable locale-independent string. */

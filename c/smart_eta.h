@@ -51,6 +51,12 @@ extern "C" {
 #define SMART_ETA_STALL_BETA         2.1296
 #define SMART_ETA_STALL_DUTY_WEIGHT  0.2832
 #define SMART_ETA_JENSEN_BOOST       0.0384
+#define SMART_ETA_UNC_Q_UP_INIT      (1.282 * 1.25)
+#define SMART_ETA_UNC_Q_LO_INIT      (1.282 * 2.00)
+#define SMART_ETA_UNC_ACI_GAMMA_S    0.12
+#define SMART_ETA_UNC_ACI_GAMMA_M    0.15
+#define SMART_ETA_LOMAX_P10_MULT     0.05071861128235722
+#define SMART_ETA_LOMAX_P90_MULT     1.9483005303442984
 
 typedef enum smart_eta_status {
     SMART_ETA_OK = 0,
@@ -73,6 +79,24 @@ typedef struct smart_eta_options {
     double initial;             /* Starting completed work offset (default 0.0). */
 } smart_eta_options;
 
+typedef struct smart_eta_snapshot_data {
+    double completed;
+    double total;
+    double remaining;
+    double progress;
+    double elapsed_seconds;
+    bool has_eta;
+    double eta_seconds;
+    bool has_speed;
+    double speed;
+    bool is_stalled;
+    bool is_finished;
+    bool is_paused;
+    bool has_bounds;
+    double eta_p10;
+    double eta_p90;
+} smart_eta_snapshot_t;
+
 typedef struct smart_eta_state {
     double smoothness;
     double min_update_interval;
@@ -83,6 +107,9 @@ typedef struct smart_eta_state {
     double elapsed_seconds;
     bool has_eta;
     double eta_seconds;
+    bool has_bounds;
+    double eta_p10;
+    double eta_p90;
     bool has_speed;
     double estimated_speed;
     bool is_stalled;
@@ -130,6 +157,28 @@ typedef struct smart_eta_state {
     double low_flow_t0;
     double low_flow_v_ema;
     double low_flow_v_var;
+
+    double unc_b_dc;
+    double unc_b_dt;
+    double unc_mu_x;
+    double unc_prev_xb;
+    bool unc_has_xb;
+    double unc_sig_x2;
+    double unc_sig_diff2;
+    double unc_n_b;
+    double unc_theta;
+    double unc_q_up;
+    double unc_q_lo;
+    bool unc_has_slot_s;
+    double unc_slot_s_t;
+    double unc_slot_s_c;
+    double unc_slot_s_v;
+    double unc_slot_s_sig;
+    bool unc_has_slot_m;
+    double unc_slot_m_t;
+    double unc_slot_m_c;
+    double unc_slot_m_v;
+    double unc_slot_m_sig;
 } smart_eta_t;
 
 static inline bool smart_eta__is_finite(double x) {
@@ -148,6 +197,168 @@ static inline double smart_eta__clamp(double x, double lo, double hi) {
 
 static inline double smart_eta__norm_zero(double x) {
     return x == 0.0 ? 0.0 : x;
+}
+
+static inline double smart_eta__ou_phi(double x) {
+    if (x < 1e-3) {
+        return 1.0 - 0.5 * x + (x * x) / 6.0;
+    }
+    if (x > 40.0) {
+        return 1.0 / x;
+    }
+    return (1.0 - exp(-x)) / x;
+}
+
+static inline double smart_eta__ou_g(double x) {
+    if (x < 0.02) {
+        return (2.0 / 3.0) * x - 0.5 * x * x + (7.0 / 30.0) * x * x * x;
+    }
+    if (x > 35.0) {
+        return (2.0 * x - 3.0) / (x * x);
+    }
+    double ex = exp(-x);
+    return (2.0 * x - 3.0 + 4.0 * ex - ex * ex) / (x * x);
+}
+
+static inline double smart_eta__compute_uncertainty_bounds(smart_eta_t *e, double eta_val) {
+    double el = e->elapsed_seconds > 0.5 ? e->elapsed_seconds : 0.5;
+    double h_val = eta_val > 0.5 ? eta_val : 0.5;
+    double sig_cap = smart_eta__clamp(e->unc_sig_x2, 0.02, 2.0);
+    double x_h = e->unc_theta * h_val;
+    double var_path = sig_cap * smart_eta__ou_g(x_h);
+    double phi_h = smart_eta__ou_phi(x_h);
+    double one_m_phi = 1.0 - phi_h;
+    double var_mean = (one_m_phi * one_m_phi) * (2.0 * sig_cap / (e->unc_theta * el + 1.5));
+    double var_early = 0.08 * exp(-el / 12.0);
+    double var_tot = var_path + var_mean + var_early;
+    double sig_eta = sqrt(var_tot > 0.0025 ? var_tot : 0.0025);
+
+    if (e->is_stalled) {
+        double st_d = e->stall_dur;
+        double st_p10 = (SMART_ETA_STALL_ALPHA + st_d) * SMART_ETA_LOMAX_P10_MULT;
+        double st_p90 = (SMART_ETA_STALL_ALPHA + st_d) * SMART_ETA_LOMAX_P90_MULT;
+        double beta_m1 = SMART_ETA_STALL_BETA - 1.0;
+        if (beta_m1 < 0.25) beta_m1 = 0.25;
+        double rem_stall = (SMART_ETA_STALL_ALPHA + st_d) / beta_m1;
+        double base_tr = eta_val - rem_stall;
+        if (base_tr < 0.0) base_tr = 0.0;
+        e->eta_p10 = base_tr * exp(-e->unc_q_lo * sig_eta) + st_p10;
+        e->eta_p90 = base_tr * exp(e->unc_q_up * sig_eta) + st_p90;
+    } else {
+        e->eta_p10 = eta_val * exp(-e->unc_q_lo * sig_eta);
+        double p90_raw = eta_val * exp(e->unc_q_up * sig_eta);
+        double p90_cap = 5.0 * eta_val + 60.0;
+        e->eta_p90 = p90_raw < p90_cap ? p90_raw : p90_cap;
+    }
+    e->has_bounds = true;
+    return sig_eta;
+}
+
+static inline void smart_eta__update_uncertainty(
+    smart_eta_t *e,
+    double t,
+    double c,
+    double dc,
+    double dt,
+    double remaining,
+    double eta_out
+) {
+    if (dt > 0.0 && dc > 0.0 && !e->is_stalled) {
+        e->unc_b_dc += dc;
+        e->unc_b_dt += dt;
+        if (e->unc_b_dt >= 1.0) {
+            double vb = e->unc_b_dc / e->unc_b_dt;
+            double xb = log(vb > SMART_ETA_EPS ? vb : SMART_ETA_EPS);
+            double a_mu = 1.0 - exp(-e->unc_b_dt / 60.0);
+            if (!e->unc_has_xb) {
+                e->unc_mu_x = xb;
+                e->unc_has_xb = true;
+            } else {
+                double dx = xb - e->unc_mu_x;
+                e->unc_mu_x += a_mu * dx;
+                double dx2 = dx * dx;
+                if (dx2 > 4.0) dx2 = 4.0;
+                e->unc_sig_x2 = (1.0 - a_mu) * e->unc_sig_x2 + a_mu * dx2;
+                double ddx = xb - e->unc_prev_xb;
+                double ddx_rate = (ddx * ddx) / e->unc_b_dt;
+                if (ddx_rate > 6.0) ddx_rate = 6.0;
+                e->unc_sig_diff2 = (1.0 - a_mu) * e->unc_sig_diff2 + a_mu * ddx_rate;
+                e->unc_n_b += 1.0;
+                double sig_x2_safe = e->unc_sig_x2 > 0.02 ? e->unc_sig_x2 : 0.02;
+                double th_raw = e->unc_sig_diff2 / (2.0 * sig_x2_safe);
+                double th_shrunk = (e->unc_n_b * th_raw + 8.0 * 0.05) / (e->unc_n_b + 8.0);
+                e->unc_theta = smart_eta__clamp(th_shrunk, 0.004, 0.80);
+            }
+            e->unc_prev_xb = xb;
+            e->unc_b_dc = 0.0;
+            e->unc_b_dt = 0.0;
+        }
+    }
+
+    double sig_eta = smart_eta__compute_uncertainty_bounds(e, eta_out);
+    double eta_safe = eta_out > 1e-6 ? eta_out : 1e-6;
+    double v_pred = remaining / eta_safe;
+    if (v_pred < SMART_ETA_EPS) v_pred = SMART_ETA_EPS;
+    double sig_slot = sig_eta > 0.06 ? sig_eta : 0.06;
+
+    /* 2-slot O(1) Adaptive Conformal Inference (3s and 15s). */
+    if (!e->unc_has_slot_s) {
+        e->unc_has_slot_s = true;
+        e->unc_slot_s_t = t;
+        e->unc_slot_s_c = c;
+        e->unc_slot_s_v = v_pred;
+        e->unc_slot_s_sig = sig_slot;
+    } else if (t - e->unc_slot_s_t >= 3.0) {
+        double v_real = (c - e->unc_slot_s_c) / (t - e->unc_slot_s_t);
+        if (v_real > SMART_ETA_EPS) {
+            double z_s = log(e->unc_slot_s_v / v_real) / e->unc_slot_s_sig;
+            double ind_up = z_s > e->unc_q_up ? 1.0 : 0.0;
+            double ind_lo = (-z_s) > e->unc_q_lo ? 1.0 : 0.0;
+            e->unc_q_up = smart_eta__clamp(
+                e->unc_q_up + SMART_ETA_UNC_ACI_GAMMA_S * (ind_up - 0.10),
+                0.70,
+                3.8
+            );
+            e->unc_q_lo = smart_eta__clamp(
+                e->unc_q_lo + SMART_ETA_UNC_ACI_GAMMA_S * (ind_lo - 0.10),
+                0.70,
+                3.8
+            );
+        }
+        e->unc_slot_s_t = t;
+        e->unc_slot_s_c = c;
+        e->unc_slot_s_v = v_pred;
+        e->unc_slot_s_sig = sig_slot;
+    }
+
+    if (!e->unc_has_slot_m) {
+        e->unc_has_slot_m = true;
+        e->unc_slot_m_t = t;
+        e->unc_slot_m_c = c;
+        e->unc_slot_m_v = v_pred;
+        e->unc_slot_m_sig = sig_slot;
+    } else if (t - e->unc_slot_m_t >= 15.0) {
+        double v_real = (c - e->unc_slot_m_c) / (t - e->unc_slot_m_t);
+        if (v_real > SMART_ETA_EPS) {
+            double z_m = log(e->unc_slot_m_v / v_real) / e->unc_slot_m_sig;
+            double ind_up = z_m > e->unc_q_up ? 1.0 : 0.0;
+            double ind_lo = (-z_m) > e->unc_q_lo ? 1.0 : 0.0;
+            e->unc_q_up = smart_eta__clamp(
+                e->unc_q_up + SMART_ETA_UNC_ACI_GAMMA_M * (ind_up - 0.10),
+                0.70,
+                3.8
+            );
+            e->unc_q_lo = smart_eta__clamp(
+                e->unc_q_lo + SMART_ETA_UNC_ACI_GAMMA_M * (ind_lo - 0.10),
+                0.70,
+                3.8
+            );
+        }
+        e->unc_slot_m_t = t;
+        e->unc_slot_m_c = c;
+        e->unc_slot_m_v = v_pred;
+        e->unc_slot_m_sig = sig_slot;
+    }
 }
 
 static inline smart_eta_options smart_eta_default_options(void) {
@@ -186,6 +397,9 @@ static inline void smart_eta__init_state(smart_eta_t *e, double total, double st
         e->base_eta = 0.0;
         e->has_eta = true;
         e->eta_seconds = 0.0;
+        e->has_bounds = true;
+        e->eta_p10 = 0.0;
+        e->eta_p90 = 0.0;
         e->has_smooth_end = true;
         e->smooth_t_end = st;
     } else {
@@ -193,6 +407,9 @@ static inline void smart_eta__init_state(smart_eta_t *e, double total, double st
         e->base_eta = 0.0;
         e->has_eta = false;
         e->eta_seconds = 0.0;
+        e->has_bounds = false;
+        e->eta_p10 = 0.0;
+        e->eta_p90 = 0.0;
         e->has_smooth_end = false;
         e->smooth_t_end = 0.0;
     }
@@ -227,6 +444,28 @@ static inline void smart_eta__init_state(smart_eta_t *e, double total, double st
     e->low_flow_t0 = st;
     e->low_flow_v_ema = 0.0;
     e->low_flow_v_var = 0.0;
+
+    e->unc_b_dc = 0.0;
+    e->unc_b_dt = 0.0;
+    e->unc_mu_x = 0.0;
+    e->unc_prev_xb = 0.0;
+    e->unc_has_xb = false;
+    e->unc_sig_x2 = 0.12;
+    e->unc_sig_diff2 = 0.015;
+    e->unc_n_b = 0.0;
+    e->unc_theta = 0.05;
+    e->unc_q_up = SMART_ETA_UNC_Q_UP_INIT;
+    e->unc_q_lo = SMART_ETA_UNC_Q_LO_INIT;
+    e->unc_has_slot_s = false;
+    e->unc_slot_s_t = 0.0;
+    e->unc_slot_s_c = 0.0;
+    e->unc_slot_s_v = 0.0;
+    e->unc_slot_s_sig = 0.06;
+    e->unc_has_slot_m = false;
+    e->unc_slot_m_t = 0.0;
+    e->unc_slot_m_c = 0.0;
+    e->unc_slot_m_v = 0.0;
+    e->unc_slot_m_sig = 0.06;
 }
 
 static inline smart_eta_status smart_eta_init(
@@ -274,6 +513,9 @@ static inline smart_eta_status smart_eta_set_total(smart_eta_t *e, double total)
         e->smooth_t_end = e->last_t;
         e->has_eta = true;
         e->eta_seconds = 0.0;
+        e->has_bounds = true;
+        e->eta_p10 = 0.0;
+        e->eta_p90 = 0.0;
         return SMART_ETA_OK;
     }
     if (e->has_speed && e->estimated_speed > SMART_ETA_EPS) {
@@ -285,6 +527,7 @@ static inline smart_eta_status smart_eta_set_total(smart_eta_t *e, double total)
             e->smooth_t_end = e->last_t + eta;
             e->has_eta = true;
             e->eta_seconds = eta;
+            smart_eta__compute_uncertainty_bounds(e, eta);
         }
     }
     return SMART_ETA_OK;
@@ -306,6 +549,8 @@ static inline void smart_eta_resume(smart_eta_t *e, double timestamp) {
     e->last_active_t += pause_dur;
     e->low_flow_t0 += pause_dur;
     if (e->has_smooth_end) e->smooth_t_end += pause_dur;
+    if (e->unc_has_slot_s) e->unc_slot_s_t += pause_dur;
+    if (e->unc_has_slot_m) e->unc_slot_m_t += pause_dur;
     e->is_paused = false;
 }
 
@@ -354,6 +599,29 @@ static inline bool smart_eta_eta_seconds(const smart_eta_t *e, double *out_eta) 
     return true;
 }
 
+static inline bool smart_eta_eta_p10(const smart_eta_t *e, double *out_p10) {
+    if (!e || !e->has_bounds) return false;
+    if (out_p10) *out_p10 = e->eta_p10;
+    return true;
+}
+
+static inline bool smart_eta_eta_p90(const smart_eta_t *e, double *out_p90) {
+    if (!e || !e->has_bounds) return false;
+    if (out_p90) *out_p90 = e->eta_p90;
+    return true;
+}
+
+static inline bool smart_eta_eta_bounds(
+    const smart_eta_t *e,
+    double *out_p10,
+    double *out_p90
+) {
+    if (!e || !e->has_bounds) return false;
+    if (out_p10) *out_p10 = e->eta_p10;
+    if (out_p90) *out_p90 = e->eta_p90;
+    return true;
+}
+
 static inline bool smart_eta_speed(const smart_eta_t *e, double *out_speed) {
     if (!e || !e->has_speed) return false;
     if (out_speed) *out_speed = e->estimated_speed;
@@ -378,6 +646,28 @@ static inline bool smart_eta_is_finished(const smart_eta_t *e) {
 
 static inline bool smart_eta_is_stalled(const smart_eta_t *e) {
     return e && e->is_stalled;
+}
+
+static inline smart_eta_snapshot_t smart_eta_snapshot(const smart_eta_t *e) {
+    smart_eta_snapshot_t s;
+    memset(&s, 0, sizeof(s));
+    if (!e) return s;
+    s.completed = e->completed;
+    s.total = e->total;
+    s.remaining = smart_eta_remaining(e);
+    s.progress = smart_eta_progress(e);
+    s.elapsed_seconds = e->elapsed_seconds;
+    s.has_eta = e->has_eta;
+    s.eta_seconds = e->eta_seconds;
+    s.has_speed = e->has_speed;
+    s.speed = e->estimated_speed;
+    s.is_stalled = e->is_stalled;
+    s.is_finished = smart_eta_is_finished(e);
+    s.is_paused = e->is_paused;
+    s.has_bounds = e->has_bounds;
+    s.eta_p10 = e->eta_p10;
+    s.eta_p90 = e->eta_p90;
+    return s;
 }
 
 /*
@@ -413,6 +703,9 @@ static inline bool smart_eta_update(
         e->base_eta = 0.0;
         e->has_eta = true;
         e->eta_seconds = 0.0;
+        e->has_bounds = true;
+        e->eta_p10 = 0.0;
+        e->eta_p90 = 0.0;
         if (out_eta) *out_eta = 0.0;
         return true;
     }
@@ -595,6 +888,9 @@ static inline bool smart_eta_update(
         e->has_base = false;
         e->has_eta = false;
         e->eta_seconds = 0.0;
+        e->has_bounds = false;
+        e->eta_p10 = 0.0;
+        e->eta_p90 = 0.0;
         return false;
     }
 
@@ -701,6 +997,9 @@ static inline bool smart_eta_update(
             e->has_base = false;
             e->has_eta = false;
             e->eta_seconds = 0.0;
+            e->has_bounds = false;
+            e->eta_p10 = 0.0;
+            e->eta_p90 = 0.0;
             e->has_speed = false;
             e->estimated_speed = 0.0;
             return false;
@@ -715,6 +1014,9 @@ static inline bool smart_eta_update(
         e->has_base = false;
         e->has_eta = false;
         e->eta_seconds = 0.0;
+        e->has_bounds = false;
+        e->eta_p10 = 0.0;
+        e->eta_p90 = 0.0;
         return false;
     }
 
@@ -723,6 +1025,7 @@ static inline bool smart_eta_update(
     e->base_eta = eta_out;
     e->has_eta = true;
     e->eta_seconds = eta_out;
+    smart_eta__update_uncertainty(e, timestamp, c, dc, dt, remaining, eta_out);
     if (out_eta) *out_eta = eta_out;
     return true;
 }
@@ -788,6 +1091,40 @@ static inline size_t smart_eta_format_eta(
     }
     return (size_t)n >= buf_size ? (buf_size - 1) : (size_t)n;
 }
+
+/*
+ * Formats calibrated (p10, p90) ETA bounds into buf (e.g. "1m 15s - 2m 10s").
+ * Returns the number of characters written (excluding NUL), or 0 if buf is NULL or buf_size == 0.
+ */
+static inline size_t smart_eta_format_eta_range(
+    double low,
+    double high,
+    bool has_bounds,
+    char *buf,
+    size_t buf_size
+) {
+    if (!buf || buf_size == 0) return 0;
+    int n;
+    if (!has_bounds || !smart_eta__is_finite(low) || !smart_eta__is_finite(high)) {
+        n = snprintf(buf, buf_size, "--:--");
+    } else {
+        char s_lo[48];
+        char s_hi[48];
+        smart_eta_format_eta(low, true, s_lo, sizeof(s_lo));
+        smart_eta_format_eta(high, true, s_hi, sizeof(s_hi));
+        if (strcmp(s_lo, s_hi) == 0) {
+            n = snprintf(buf, buf_size, "%s", s_lo);
+        } else {
+            n = snprintf(buf, buf_size, "%s - %s", s_lo, s_hi);
+        }
+    }
+    if (n < 0) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return (size_t)n >= buf_size ? (buf_size - 1) : (size_t)n;
+}
+
 /*
  * Formats speed into buf using an invariant '.' decimal separator regardless of LC_NUMERIC.
  * Pass NULL or "B" for binary 1024-based byte suffixes (B/s .. TB/s).
@@ -861,25 +1198,32 @@ static inline size_t smart_eta_format_speed(
 #define SMART_ETA_MAX_FACTORS 16
 #endif
 
-#define SMART_ETA_MF_BASE_LR         0.35
-#define SMART_ETA_MF_MAX_LR          0.85
-#define SMART_ETA_MF_FRESH_BOOST     2.2
-#define SMART_ETA_MF_FRESH_DECAY     25.0
-#define SMART_ETA_MF_STREAK_DECAY    0.45
+#define SMART_ETA_MF_R0              0.04
+#define SMART_ETA_MF_NU              3.0
+#define SMART_ETA_MF_Q_BASE          0.0012
+#define SMART_ETA_MF_Q_SHIFT         0.30
+#define SMART_ETA_MF_V_INIT          1.8
+#define SMART_ETA_MF_V_MIN           0.008
+#define SMART_ETA_MF_V_MAX           4.0
+#define SMART_ETA_MF_EPS_MIX         0.06
+#define SMART_ETA_MF_CUSUM_CLIP      0.70
 #define SMART_ETA_MF_CUSUM_THRESH    0.20
 #define SMART_ETA_MF_CUSUM_DRIFT     0.18
-#define SMART_ETA_MF_CUSUM_SCALE     1.4
+#define SMART_ETA_MF_CUSUM_DECAY     0.35
+#define SMART_ETA_MF_CUSUM_DEADZONE  0.72
+#define SMART_ETA_MF_CUSUM_SCALE     1.15
 #define SMART_ETA_MF_CUSUM_CAP       4.0
-#define SMART_ETA_MF_RAW_LR_CLIP     1.2
-#define SMART_ETA_MF_BASE_ERR_CLIP   0.45
-#define SMART_ETA_MF_SHIFT_ERR_CLIP  0.95
 #define SMART_ETA_MF_STEP_CLIP       1.2
-#define SMART_ETA_MF_PRED_SHARE_W    0.65
-#define SMART_ETA_MF_DU_SHARE_W      0.35
 #define SMART_ETA_MF_MIN_ALPHA       1e-6
 #define SMART_ETA_MF_MAX_ALPHA       1e8
-#define SMART_ETA_MF_STALL_THRESHOLD 2.0
+#define SMART_ETA_MF_LO_THETA        (-13.815510557964274)
+#define SMART_ETA_MF_HI_THETA        18.420680743952367
+#define SMART_ETA_MF_INIT_THETA      2.302585092994046
+#define SMART_ETA_MF_DUTY_TAU        40.0
 #define SMART_ETA_MF_MIN_DUTY        0.25
+#define SMART_ETA_MF_STALL_THRESHOLD 2.0
+#define SMART_ETA_MF_LOMAX_ALPHA     2.5
+#define SMART_ETA_MF_LOMAX_DENOM     2.5
 
 typedef struct smart_eta_mf_options {
     double start_time;      /* Initial timestamp in seconds (default 0.0). */
@@ -895,11 +1239,12 @@ typedef struct smart_eta_mf_state {
     double totals[SMART_ETA_MAX_FACTORS];
     double completed[SMART_ETA_MAX_FACTORS];
     double prev_u[SMART_ETA_MAX_FACTORS];
-    double alpha[SMART_ETA_MAX_FACTORS];
-    double dim_obs[SMART_ETA_MAX_FACTORS];
+    double theta[SMART_ETA_MAX_FACTORS];
+    double v_diag[SMART_ETA_MAX_FACTORS];
     bool initialized;
     double active_time;
     double stall_time;
+    double duty_ema;
     double cusum_pos;
     double cusum_neg;
     bool has_eta;
@@ -965,8 +1310,8 @@ static inline smart_eta_status smart_eta_mf_init(
         e->totals[j] = tot;
         e->completed[j] = smart_eta__norm_zero(comp);
         e->prev_u[j] = e->completed[j] / tot;
-        e->alpha[j] = 10.0;
-        e->dim_obs[j] = 0.0;
+        e->theta[j] = SMART_ETA_MF_INIT_THETA;
+        e->v_diag[j] = SMART_ETA_MF_V_INIT;
         if (e->completed[j] < tot) {
             all_done = false;
         }
@@ -975,6 +1320,7 @@ static inline smart_eta_status smart_eta_mf_init(
     e->initialized = false;
     e->active_time = 0.0;
     e->stall_time = 0.0;
+    e->duty_ema = 1.0;
     e->cusum_pos = 0.0;
     e->cusum_neg = 0.0;
     e->is_done = all_done;
@@ -1018,10 +1364,10 @@ static inline smart_eta_status smart_eta_mf_set_totals(
     bool all_done = true;
     for (size_t j = 0; j < k; j++) {
         double scale_ratio = totals[j] / e->totals[j];
-        e->alpha[j] = smart_eta__clamp(
-            e->alpha[j] * scale_ratio,
-            SMART_ETA_MF_MIN_ALPHA,
-            SMART_ETA_MF_MAX_ALPHA
+        e->theta[j] = smart_eta__clamp(
+            e->theta[j] + log(scale_ratio),
+            SMART_ETA_MF_LO_THETA,
+            SMART_ETA_MF_HI_THETA
         );
         e->totals[j] = totals[j];
         double u = e->completed[j] / e->totals[j];
@@ -1133,12 +1479,15 @@ static inline bool smart_eta_mf_update(
     }
     e->last_t = t;
 
+    double a_duty = 1.0 - exp(-dt / SMART_ETA_MF_DUTY_TAU);
     if (du_sum <= 1e-12) {
         e->stall_time += dt;
+        e->duty_ema = (1.0 - a_duty) * e->duty_ema;
         e->is_stalled = (e->stall_time >= SMART_ETA_MF_STALL_THRESHOLD);
     } else {
         e->active_time += dt;
         e->stall_time = 0.0;
+        e->duty_ema = (1.0 - a_duty) * e->duty_ema + a_duty;
         e->is_stalled = false;
         if (!e->initialized) {
             double init_a = smart_eta__clamp(
@@ -1146,64 +1495,87 @@ static inline bool smart_eta_mf_update(
                 SMART_ETA_MF_MIN_ALPHA,
                 SMART_ETA_MF_MAX_ALPHA
             );
+            double init_th = log(init_a);
             for (size_t j = 0; j < k; j++) {
-                e->alpha[j] = init_a;
+                e->theta[j] = init_th;
             }
             e->initialized = true;
         }
 
+        double alphas[SMART_ETA_MAX_FACTORS];
         double pred_dt = 0.0;
         for (size_t j = 0; j < k; j++) {
-            pred_dt += e->alpha[j] * du[j];
+            alphas[j] = exp(e->theta[j]);
+            pred_dt += alphas[j] * du[j];
         }
         if (pred_dt < 1e-9) pred_dt = 1e-9;
 
-        double raw_log_err = log(dt / pred_dt);
-        double clipped_lr = smart_eta__clamp(
-            raw_log_err,
-            -SMART_ETA_MF_RAW_LR_CLIP,
-            SMART_ETA_MF_RAW_LR_CLIP
+        double e_t = log(dt / pred_dt);
+
+        /* 2-Streak CUSUM gate: single outlier stays below deadzone -> shift = 0.0. */
+        double c_lr = smart_eta__clamp(
+            e_t,
+            -SMART_ETA_MF_CUSUM_CLIP,
+            SMART_ETA_MF_CUSUM_CLIP
         );
 
-        if (clipped_lr > SMART_ETA_MF_CUSUM_THRESH) {
-            double c = e->cusum_pos + clipped_lr - SMART_ETA_MF_CUSUM_DRIFT;
-            e->cusum_pos = c < SMART_ETA_MF_CUSUM_CAP ? c : SMART_ETA_MF_CUSUM_CAP;
-            e->cusum_neg *= SMART_ETA_MF_STREAK_DECAY;
-        } else if (clipped_lr < -SMART_ETA_MF_CUSUM_THRESH) {
-            double c = e->cusum_neg - clipped_lr - SMART_ETA_MF_CUSUM_DRIFT;
-            e->cusum_neg = c < SMART_ETA_MF_CUSUM_CAP ? c : SMART_ETA_MF_CUSUM_CAP;
-            e->cusum_pos *= SMART_ETA_MF_STREAK_DECAY;
+        if (c_lr > SMART_ETA_MF_CUSUM_THRESH) {
+            double c_val = e->cusum_pos + c_lr - SMART_ETA_MF_CUSUM_DRIFT;
+            e->cusum_pos = c_val < SMART_ETA_MF_CUSUM_CAP ? c_val : SMART_ETA_MF_CUSUM_CAP;
+            e->cusum_neg *= SMART_ETA_MF_CUSUM_DECAY;
+        } else if (c_lr < -SMART_ETA_MF_CUSUM_THRESH) {
+            double c_val = e->cusum_neg - c_lr - SMART_ETA_MF_CUSUM_DRIFT;
+            e->cusum_neg = c_val < SMART_ETA_MF_CUSUM_CAP ? c_val : SMART_ETA_MF_CUSUM_CAP;
+            e->cusum_pos *= SMART_ETA_MF_CUSUM_DECAY;
         } else {
-            e->cusum_pos *= SMART_ETA_MF_STREAK_DECAY;
-            e->cusum_neg *= SMART_ETA_MF_STREAK_DECAY;
+            e->cusum_pos *= SMART_ETA_MF_CUSUM_DECAY;
+            e->cusum_neg *= SMART_ETA_MF_CUSUM_DECAY;
         }
 
-        double max_cusum = e->cusum_pos > e->cusum_neg ? e->cusum_pos : e->cusum_neg;
-        double shift = max_cusum / SMART_ETA_MF_CUSUM_SCALE;
-        if (shift > 1.0) shift = 1.0;
+        double peak_c = e->cusum_pos > e->cusum_neg ? e->cusum_pos : e->cusum_neg;
+        double shift = smart_eta__clamp(
+            (peak_c - SMART_ETA_MF_CUSUM_DEADZONE) / SMART_ETA_MF_CUSUM_SCALE,
+            0.0,
+            1.0
+        );
 
-        double clip_val = SMART_ETA_MF_BASE_ERR_CLIP + SMART_ETA_MF_SHIFT_ERR_CLIP * shift;
-        double log_err = smart_eta__clamp(raw_log_err, -clip_val, clip_val);
-        double lr = SMART_ETA_MF_BASE_LR + (SMART_ETA_MF_MAX_LR - SMART_ETA_MF_BASE_LR) * shift;
-
+        double q_vec[SMART_ETA_MAX_FACTORS];
+        double hq = 0.0;
         for (size_t j = 0; j < k; j++) {
-            double pred_share = (e->alpha[j] * du[j]) / pred_dt;
-            double du_share = du[j] / du_sum;
-            double share = SMART_ETA_MF_PRED_SHARE_W * pred_share
-                + SMART_ETA_MF_DU_SHARE_W * du_share;
-            double fresh_mult = 1.0 + (SMART_ETA_MF_FRESH_BOOST - 1.0)
-                / (1.0 + e->dim_obs[j] * SMART_ETA_MF_FRESH_DECAY);
-            double step = smart_eta__clamp(
-                lr * log_err * share * fresh_mult,
-                -SMART_ETA_MF_STEP_CLIP,
-                SMART_ETA_MF_STEP_CLIP
-            );
-            e->alpha[j] = smart_eta__clamp(
-                e->alpha[j] * exp(step),
-                SMART_ETA_MF_MIN_ALPHA,
-                SMART_ETA_MF_MAX_ALPHA
-            );
-            e->dim_obs[j] += du[j];
+            double hj = (1.0 - SMART_ETA_MF_EPS_MIX) * ((alphas[j] * du[j]) / pred_dt)
+                + SMART_ETA_MF_EPS_MIX * (du[j] / du_sum);
+            double vj = e->v_diag[j] + SMART_ETA_MF_Q_BASE * hj + SMART_ETA_MF_Q_SHIFT * shift;
+            if (vj > SMART_ETA_MF_V_MAX) vj = SMART_ETA_MF_V_MAX;
+            e->v_diag[j] = vj;
+            double qj = vj * hj;
+            q_vec[j] = qj;
+            hq += hj * qj;
+        }
+
+        double s0 = hq + SMART_ETA_MF_R0;
+        double s0_safe = s0 > 1e-9 ? s0 : 1e-9;
+        double w_rob_base = (SMART_ETA_MF_NU + 1.0) / (SMART_ETA_MF_NU + (e_t * e_t) / s0_safe);
+        double w_rob = pow(w_rob_base, 1.0 - shift);
+        double w_rob_safe = w_rob > 0.015 ? w_rob : 0.015;
+        double r_eff = SMART_ETA_MF_R0 / w_rob_safe;
+
+        double s_tot = hq + r_eff;
+        if (s_tot > 1e-12) {
+            for (size_t j = 0; j < k; j++) {
+                double k_gain = q_vec[j] / s_tot;
+                double step = smart_eta__clamp(
+                    k_gain * e_t,
+                    -SMART_ETA_MF_STEP_CLIP,
+                    SMART_ETA_MF_STEP_CLIP
+                );
+                e->theta[j] = smart_eta__clamp(
+                    e->theta[j] + step,
+                    SMART_ETA_MF_LO_THETA,
+                    SMART_ETA_MF_HI_THETA
+                );
+                double next_v = e->v_diag[j] - (q_vec[j] * q_vec[j]) / s_tot;
+                e->v_diag[j] = smart_eta__clamp(next_v, SMART_ETA_MF_V_MIN, SMART_ETA_MF_V_MAX);
+            }
         }
     }
 
@@ -1215,15 +1587,14 @@ static inline bool smart_eta_mf_update(
     for (size_t j = 0; j < k; j++) {
         double rem_u = 1.0 - u[j];
         if (rem_u > 0.0) {
-            raw_eta += e->alpha[j] * rem_u;
+            raw_eta += exp(e->theta[j]) * rem_u;
         }
     }
 
-    double elapsed = t - e->start_time;
-    if (e->stall_time > 0.0 && e->active_time > 0.5 && elapsed > 0.0) {
-        double duty = e->active_time / elapsed;
-        if (duty < SMART_ETA_MF_MIN_DUTY) duty = SMART_ETA_MF_MIN_DUTY;
-        raw_eta = raw_eta / duty;
+    double duty_safe = e->duty_ema > SMART_ETA_MF_MIN_DUTY ? e->duty_ema : SMART_ETA_MF_MIN_DUTY;
+    raw_eta = raw_eta / duty_safe;
+    if (e->stall_time >= SMART_ETA_MF_STALL_THRESHOLD) {
+        raw_eta += (SMART_ETA_MF_LOMAX_ALPHA + e->stall_time) / SMART_ETA_MF_LOMAX_DENOM;
     }
 
     e->has_raw_eta = true;
@@ -1304,12 +1675,17 @@ static inline size_t smart_eta_mf_format_eta(
 #endif
 
 #define SMART_ETA_STAGE_MIN_RATIO            1e-4
-#define SMART_ETA_STAGE_CUR_FRAC_SEC         0.12
-#define SMART_ETA_STAGE_CUR_WEIGHT_MULT      1.15
-#define SMART_ETA_STAGE_MULTI_KAPPA_BASE     0.12
-#define SMART_ETA_STAGE_MULTI_KAPPA_VAR_MULT 3.5
-#define SMART_ETA_STAGE_SINGLE_KAPPA_BASE    0.45
-#define SMART_ETA_STAGE_SINGLE_KAPPA_LOG_M   0.35
+#define SMART_ETA_STAGE_COLD_PRIOR_FRAC      0.20
+#define SMART_ETA_STAGE_COLD_PRIOR_TAU       0.05
+#define SMART_ETA_STAGE_CUR_WEIGHT_HALF      0.08
+#define SMART_ETA_STAGE_MIN_STALL_WEIGHT     0.25
+#define SMART_ETA_STAGE_SEC_CUR_FRAC         0.06
+#define SMART_ETA_STAGE_SEC_WARMUP_RATIO     1.6
+#define SMART_ETA_STAGE_SEC_WARMUP_WEIGHT    0.20
+#define SMART_ETA_STAGE_SINGLE_SIGMA_BASE    0.50
+#define SMART_ETA_STAGE_SINGLE_SIGMA_LOG_M   0.40
+#define SMART_ETA_STAGE_FW_SCALE             0.40
+#define SMART_ETA_STAGE_FW_SIG_CAP           0.60
 #define SMART_ETA_STAGE_WARMUP_RATIO         1.5
 #define SMART_ETA_STAGE_EMA_ALPHA            0.45
 #define SMART_ETA_STAGE_WARMUP_LIVE_FRAC     0.25
@@ -1317,6 +1693,9 @@ static inline size_t smart_eta_mf_format_eta(
 #define SMART_ETA_STAGE_WARMUP_LIVE_CAP      0.85
 #define SMART_ETA_STAGE_WEIGHT_CUR_FRAC      0.20
 #define SMART_ETA_STAGE_WEIGHT_CUR_MULT      0.30
+#define SMART_ETA_STAGE_DRIFT_SHRINK_C       2.5
+#define SMART_ETA_STAGE_DRIFT_MIN            (-0.04)
+#define SMART_ETA_STAGE_DRIFT_MAX            0.05
 
 typedef struct smart_eta_stage_options {
     bool priors_are_seconds; /* True if priors are estimated seconds, false for relative weights. */
@@ -1335,6 +1714,8 @@ typedef struct smart_eta_stage_state {
     bool has_active_eta;
     smart_eta_t active_eta;
     double active_start_t;
+    double active_stalled_ticks;
+    double active_total_ticks;
 
     bool stage_completed[SMART_ETA_MAX_STAGES];
     bool has_stage_duration[SMART_ETA_MAX_STAGES];
@@ -1342,6 +1723,10 @@ typedef struct smart_eta_stage_state {
 
     size_t completed_ratios_count;
     double completed_ratios[SMART_ETA_MAX_STAGES];
+    double completed_log_ratios[SMART_ETA_MAX_STAGES];
+    double completed_weights[SMART_ETA_MAX_STAGES];
+    int completed_indices[SMART_ETA_MAX_STAGES];
+    double last_scale;
 
     bool has_eta;
     double disp_eta;
@@ -1435,7 +1820,10 @@ static inline smart_eta_status smart_eta_stage_init(
     e->active_idx = -1;
     e->has_active_eta = false;
     e->active_start_t = 0.0;
+    e->active_stalled_ticks = 0.0;
+    e->active_total_ticks = 0.0;
     e->completed_ratios_count = 0;
+    e->last_scale = 1.0;
     e->has_eta = false;
     e->disp_eta = 0.0;
     e->has_last_t = o.has_start_time;
@@ -1450,6 +1838,9 @@ static inline smart_eta_status smart_eta_stage_init(
         e->has_stage_duration[j] = false;
         e->stage_durations[j] = 0.0;
         e->completed_ratios[j] = 0.0;
+        e->completed_log_ratios[j] = 0.0;
+        e->completed_weights[j] = 0.0;
+        e->completed_indices[j] = 0;
     }
     return SMART_ETA_OK;
 }
@@ -1481,11 +1872,23 @@ static inline void smart_eta_stage_finish(smart_eta_stage_t *e, double timestamp
         e->has_stage_duration[idx] = true;
         e->stage_durations[idx] = dur;
         if (dur > 0.0 && e->completed_ratios_count < (size_t)SMART_ETA_MAX_STAGES) {
-            e->completed_ratios[e->completed_ratios_count++] = dur / e->priors[idx];
+            double r_done = dur / e->priors[idx];
+            double tot_ticks = e->active_total_ticks > 1.0 ? e->active_total_ticks : 1.0;
+            double rho = 1.0 - (e->active_stalled_ticks / tot_ticks);
+            double w = rho * rho;
+            if (w < SMART_ETA_STAGE_MIN_STALL_WEIGHT) w = SMART_ETA_STAGE_MIN_STALL_WEIGHT;
+            double r_safe = r_done > SMART_ETA_STAGE_MIN_RATIO ? r_done : SMART_ETA_STAGE_MIN_RATIO;
+            size_t pos = e->completed_ratios_count++;
+            e->completed_ratios[pos] = r_done;
+            e->completed_log_ratios[pos] = log(r_safe);
+            e->completed_weights[pos] = w;
+            e->completed_indices[pos] = (int)idx;
         }
     }
     e->has_active_eta = false;
     e->active_idx = -1;
+    e->active_stalled_ticks = 0.0;
+    e->active_total_ticks = 0.0;
     e->has_last_t = true;
     e->last_t = t;
     if (smart_eta_stage_is_done(e)) {
@@ -1521,6 +1924,8 @@ static inline smart_eta_status smart_eta_stage_start(
 
     e->active_idx = (int)index;
     e->active_start_t = t;
+    e->active_stalled_ticks = 0.0;
+    e->active_total_ticks = 0.0;
     e->active_eta = next_eta;
     e->has_active_eta = true;
     e->has_last_t = true;
@@ -1534,102 +1939,228 @@ static inline smart_eta_status smart_eta_stage_set_total(smart_eta_stage_t *e, d
     return smart_eta_set_total(&e->active_eta, total);
 }
 
-static inline double smart_eta_stage__compute_future_eta(
+static inline void smart_eta_stage__compute_stage_and_future(
     const smart_eta_stage_t *e,
     double cur_el,
     double cur_frac,
-    double cur_rem
+    double cur_rem,
+    double *out_cur_rem_eff,
+    double *out_future_eta,
+    double *out_scale
 ) {
-    double rem_priors = 0.0;
+    double cur_p = e->priors[(size_t)e->active_idx];
+
+    /* Cold-start prior ONLY when priors_are_seconds is true. */
+    double cur_rem_eff;
+    if (e->priors_are_seconds && cur_frac < SMART_ETA_STAGE_COLD_PRIOR_FRAC) {
+        double prior_cur_rem = cur_p * e->last_scale - cur_el;
+        if (prior_cur_rem < 0.0) prior_cur_rem = 0.0;
+        double lam_cold = exp(-cur_frac / SMART_ETA_STAGE_COLD_PRIOR_TAU);
+        cur_rem_eff = (1.0 - lam_cold) * cur_rem + lam_cold * prior_cur_rem;
+    } else {
+        cur_rem_eff = cur_rem;
+    }
+
+    double rem_list[SMART_ETA_MAX_STAGES];
+    size_t rem_count = 0;
+    double p_rem = 0.0;
     for (size_t j = 0; j < e->m; j++) {
         if ((int)j != e->active_idx && !e->stage_completed[j]) {
-            rem_priors += e->priors[j];
+            rem_list[rem_count++] = e->priors[j];
+            p_rem += e->priors[j];
         }
     }
-    if (rem_priors <= 0.0) return 0.0;
+    if (p_rem <= 0.0) {
+        *out_cur_rem_eff = cur_rem_eff;
+        *out_future_eta = 0.0;
+        return;
+    }
 
-    double cur_p = e->priors[(size_t)e->active_idx];
-    double cur_ratio = (cur_el + cur_rem) / cur_p;
+    double cur_ratio = (cur_el + cur_rem_eff) / cur_p;
+    if (cur_ratio < SMART_ETA_STAGE_MIN_RATIO) cur_ratio = SMART_ETA_STAGE_MIN_RATIO;
+    double tot_ticks = e->active_total_ticks > 1.0 ? e->active_total_ticks : 1.0;
+    double cur_rho = 1.0 - (e->active_stalled_ticks / tot_ticks);
+    double cf2 = cur_frac * cur_frac;
+    double w_cur_base = cf2 / (cf2 + SMART_ETA_STAGE_CUR_WEIGHT_HALF);
+    double rho2 = cur_rho * cur_rho;
+    if (rho2 < SMART_ETA_STAGE_MIN_STALL_WEIGHT) rho2 = SMART_ETA_STAGE_MIN_STALL_WEIGHT;
+    double w_cur = w_cur_base * rho2;
 
     if (e->priors_are_seconds) {
-        double log_vals[SMART_ETA_MAX_STAGES + 1];
-        double weights[SMART_ETA_MAX_STAGES + 1];
-        size_t n = 0;
-
-        for (size_t i = 0; i < e->completed_ratios_count; i++) {
-            double r = e->completed_ratios[i];
-            if (r < SMART_ETA_STAGE_MIN_RATIO) r = SMART_ETA_STAGE_MIN_RATIO;
-            log_vals[n] = log(r);
-            weights[n] = 1.0;
+        double ys[SMART_ETA_MAX_STAGES + 1];
+        double ws[SMART_ETA_MAX_STAGES + 1];
+        size_t n = e->completed_ratios_count;
+        for (size_t i = 0; i < n; i++) {
+            ys[i] = e->completed_log_ratios[i];
+            ws[i] = e->completed_weights[i];
+        }
+        if (e->completed_ratios_count >= 2
+            && e->completed_ratios[0] > SMART_ETA_STAGE_SEC_WARMUP_RATIO * e->completed_ratios[1]) {
+            if (ws[0] > SMART_ETA_STAGE_SEC_WARMUP_WEIGHT) {
+                ws[0] = SMART_ETA_STAGE_SEC_WARMUP_WEIGHT;
+            }
+        }
+        if (cur_frac > SMART_ETA_STAGE_SEC_CUR_FRAC) {
+            ys[n] = log(cur_ratio);
+            ws[n] = w_cur;
             n++;
         }
-        if (cur_frac > SMART_ETA_STAGE_CUR_FRAC_SEC) {
-            double r = cur_ratio;
-            if (r < SMART_ETA_STAGE_MIN_RATIO) r = SMART_ETA_STAGE_MIN_RATIO;
-            double w = cur_frac * SMART_ETA_STAGE_CUR_WEIGHT_MULT;
-            if (w > 1.0) w = 1.0;
-            log_vals[n] = log(r);
-            weights[n] = w;
-            n++;
-        }
 
-        double scale = 1.0;
-        if (n > 0) {
-            double w_tot = 0.0;
-            double w_log_sum = 0.0;
-            for (size_t i = 0; i < n; i++) {
-                w_tot += weights[i];
-                w_log_sum += weights[i] * log_vals[i];
-            }
-            double log_mean = w_log_sum / w_tot;
-            double eff_kappa;
-            if (n >= 2) {
-                double var_sum = 0.0;
-                for (size_t i = 0; i < n; i++) {
-                    double d = log_vals[i] - log_mean;
-                    var_sum += weights[i] * d * d;
-                }
-                double var = var_sum / w_tot;
-                eff_kappa = SMART_ETA_STAGE_MULTI_KAPPA_BASE
-                    + SMART_ETA_STAGE_MULTI_KAPPA_VAR_MULT * var;
-            } else {
-                eff_kappa = SMART_ETA_STAGE_SINGLE_KAPPA_BASE
-                    + SMART_ETA_STAGE_SINGLE_KAPPA_LOG_M * fabs(log_mean);
-            }
-            scale = exp((w_tot * log_mean) / (w_tot + eff_kappa));
-        }
-        return rem_priors * scale;
-    }
+        double w_sum = 0.0;
+        for (size_t i = 0; i < n; i++) w_sum += ws[i];
 
-    /* Relative weights mode (no prior seconds, e.g. ML epochs). */
-    double scale;
-    if (e->completed_ratios_count == 0) {
-        scale = cur_ratio;
-    } else {
-        double ema_r = e->completed_ratios[0];
-        for (size_t j = 1; j < e->completed_ratios_count; j++) {
-            double r = e->completed_ratios[j];
-            if (j == 1 && e->completed_ratios[0] > SMART_ETA_STAGE_WARMUP_RATIO * r) {
-                ema_r = r;
-            } else {
-                ema_r = (1.0 - SMART_ETA_STAGE_EMA_ALPHA) * ema_r
-                    + SMART_ETA_STAGE_EMA_ALPHA * r;
-            }
-        }
-        if (e->completed_ratios_count == 1
-            && cur_frac > SMART_ETA_STAGE_WARMUP_LIVE_FRAC
-            && e->completed_ratios[0] > SMART_ETA_STAGE_WARMUP_RATIO * cur_ratio) {
-            double w_cur = cur_frac * SMART_ETA_STAGE_WARMUP_LIVE_MULT;
-            if (w_cur > SMART_ETA_STAGE_WARMUP_LIVE_CAP) w_cur = SMART_ETA_STAGE_WARMUP_LIVE_CAP;
-            scale = (1.0 - w_cur) * ema_r + w_cur * cur_ratio;
-        } else if (cur_frac > SMART_ETA_STAGE_WEIGHT_CUR_FRAC) {
-            double w_cur = SMART_ETA_STAGE_WEIGHT_CUR_MULT * cur_frac;
-            scale = (1.0 - w_cur) * ema_r + w_cur * cur_ratio;
+        double scale;
+        if (w_sum <= 1e-6) {
+            scale = 1.0;
         } else {
-            scale = ema_r;
+            double wy_sum = 0.0;
+            double w_sq = 0.0;
+            for (size_t i = 0; i < n; i++) {
+                wy_sum += ws[i] * ys[i];
+                w_sq += ws[i] * ws[i];
+            }
+            double y_bar = wy_sum / w_sum;
+            double w_sq_safe = w_sq > 1e-9 ? w_sq : 1e-9;
+            double n_eff = (w_sum * w_sum) / w_sq_safe;
+            double s_y2;
+            double sigma_bar2;
+            if (n_eff >= 1.5 && n >= 2) {
+                double denom = w_sum - w_sq / w_sum;
+                if (denom < 0.5) denom = 0.5;
+                double wdev2 = 0.0;
+                for (size_t i = 0; i < n; i++) {
+                    double d = ys[i] - y_bar;
+                    wdev2 += ws[i] * d * d;
+                }
+                s_y2 = wdev2 / denom;
+                sigma_bar2 = s_y2 / w_sum;
+            } else {
+                s_y2 = 0.15;
+                sigma_bar2 = SMART_ETA_STAGE_SINGLE_SIGMA_BASE
+                    + SMART_ETA_STAGE_SINGLE_SIGMA_LOG_M * fabs(y_bar);
+            }
+
+            double tau2 = y_bar * y_bar - sigma_bar2;
+            if (tau2 < 0.0) tau2 = 0.0;
+            double mu_eb = (tau2 + sigma_bar2) > 1e-9
+                ? (tau2 / (tau2 + sigma_bar2)) * y_bar
+                : 0.0;
+
+            double delta_fw = 0.0;
+            if (rem_count >= 2 && s_y2 > 1e-4 && n_eff >= 1.5) {
+                double rem_sq = 0.0;
+                for (size_t i = 0; i < rem_count; i++) {
+                    rem_sq += rem_list[i] * rem_list[i];
+                }
+                double h_rem = rem_sq / (p_rem * p_rem);
+                double sig_cap = s_y2 < SMART_ETA_STAGE_FW_SIG_CAP ? s_y2 : SMART_ETA_STAGE_FW_SIG_CAP;
+                delta_fw = SMART_ETA_STAGE_FW_SCALE
+                    * (0.5 * sig_cap - 0.5 * log(1.0 + h_rem * (exp(sig_cap) - 1.0)));
+            }
+            scale = exp(mu_eb + delta_fw);
+        }
+
+        if (out_scale) *out_scale = scale;
+        *out_cur_rem_eff = cur_rem_eff;
+        *out_future_eta = p_rem * scale;
+        return;
+    }
+
+    /* Relative weights mode (ML epochs / equal weights). */
+    if (e->completed_ratios_count == 0) {
+        if (out_scale) *out_scale = cur_ratio;
+        *out_cur_rem_eff = cur_rem_eff;
+        *out_future_eta = p_rem * cur_ratio;
+        return;
+    }
+
+    size_t start_k = (e->completed_ratios_count >= 2
+        && e->completed_ratios[0] > SMART_ETA_STAGE_WARMUP_RATIO * e->completed_ratios[1])
+        ? 1u
+        : 0u;
+    size_t eff_n = e->completed_ratios_count - start_k;
+
+    double ema_r = e->completed_ratios[start_k];
+    for (size_t i = start_k + 1; i < e->completed_ratios_count; i++) {
+        ema_r = (1.0 - SMART_ETA_STAGE_EMA_ALPHA) * ema_r
+            + SMART_ETA_STAGE_EMA_ALPHA * e->completed_ratios[i];
+    }
+
+    double base_r;
+    if (e->completed_ratios_count == 1
+        && cur_frac > SMART_ETA_STAGE_WARMUP_LIVE_FRAC
+        && e->completed_ratios[0] > SMART_ETA_STAGE_WARMUP_RATIO * cur_ratio) {
+        double w_b = cur_frac * SMART_ETA_STAGE_WARMUP_LIVE_MULT;
+        if (w_b > SMART_ETA_STAGE_WARMUP_LIVE_CAP) w_b = SMART_ETA_STAGE_WARMUP_LIVE_CAP;
+        base_r = (1.0 - w_b) * ema_r + w_b * cur_ratio;
+    } else if (cur_frac > SMART_ETA_STAGE_WEIGHT_CUR_FRAC) {
+        double w_b = SMART_ETA_STAGE_WEIGHT_CUR_MULT * cur_frac;
+        base_r = (1.0 - w_b) * ema_r + w_b * cur_ratio;
+    } else {
+        base_r = ema_r;
+    }
+
+    /* Shrunken linear drift for thermal throttling in ML epochs. */
+    double b_eff = 0.0;
+    if (eff_n >= 3) {
+        double n_d = (double)eff_n;
+        double sum_x = 0.0;
+        double sum_y = 0.0;
+        for (size_t i = start_k; i < e->completed_ratios_count; i++) {
+            sum_x += (double)e->completed_indices[i];
+            sum_y += e->completed_log_ratios[i];
+        }
+        double xm = sum_x / n_d;
+        double ym = sum_y / n_d;
+        double sxx = 0.0;
+        for (size_t i = start_k; i < e->completed_ratios_count; i++) {
+            double dx = (double)e->completed_indices[i] - xm;
+            sxx += dx * dx;
+        }
+        if (sxx > 0.5) {
+            double sxy = 0.0;
+            for (size_t i = start_k; i < e->completed_ratios_count; i++) {
+                sxy += ((double)e->completed_indices[i] - xm) * (e->completed_log_ratios[i] - ym);
+            }
+            double b_hat = sxy / sxx;
+            double sse = 0.0;
+            for (size_t i = start_k; i < e->completed_ratios_count; i++) {
+                double pred_y = ym + b_hat * ((double)e->completed_indices[i] - xm);
+                double err_y = e->completed_log_ratios[i] - pred_y;
+                sse += err_y * err_y;
+            }
+            double dof = n_d - 2.0;
+            if (dof < 1.0) dof = 1.0;
+            double s2 = sse / dof;
+            double s2_over_sxx = s2 / sxx;
+            if (s2_over_sxx < 1e-8) s2_over_sxx = 1e-8;
+            double se_b = sqrt(s2_over_sxx);
+            double se_b_safe = se_b > 1e-3 ? se_b : 1e-3;
+            double t_stat = fabs(b_hat) / se_b_safe;
+            double t2 = t_stat * t_stat;
+            if (t2 < 1e-6) t2 = 1e-6;
+            double shrink = 1.0 - SMART_ETA_STAGE_DRIFT_SHRINK_C / t2;
+            if (shrink < 0.0) shrink = 0.0;
+            b_eff = smart_eta__clamp(b_hat * shrink, SMART_ETA_STAGE_DRIFT_MIN, SMART_ETA_STAGE_DRIFT_MAX);
         }
     }
-    return rem_priors * scale;
+
+    if (out_scale) *out_scale = base_r;
+
+    double future_eta;
+    if (fabs(b_eff) > 1e-4) {
+        future_eta = 0.0;
+        for (size_t i = 0; i < rem_count; i++) {
+            size_t step_i = i + 1;
+            double step_cap = step_i < 10u ? (double)step_i : 10.0;
+            future_eta += rem_list[i] * base_r * exp(b_eff * step_cap);
+        }
+    } else {
+        future_eta = p_rem * base_r;
+    }
+
+    *out_cur_rem_eff = cur_rem_eff;
+    *out_future_eta = future_eta;
 }
 
 static inline bool smart_eta_stage_update(
@@ -1648,15 +2179,24 @@ static inline bool smart_eta_stage_update(
     e->last_t = t;
 
     double cur_rem = 0.0;
-    if (!smart_eta_update(&e->active_eta, completed, t, &cur_rem)) {
+    bool has_cur = smart_eta_update(&e->active_eta, completed, t, &cur_rem);
+    e->active_total_ticks += 1.0;
+    if (smart_eta_is_stalled(&e->active_eta)) {
+        e->active_stalled_ticks += 1.0;
+    }
+    if (!has_cur) {
         return smart_eta_stage_eta_seconds(e, out_eta);
     }
 
     double cur_el = t - e->active_start_t;
     if (cur_el < 0.0) cur_el = 0.0;
     double cur_frac = smart_eta_progress(&e->active_eta);
-    double future_eta = smart_eta_stage__compute_future_eta(e, cur_el, cur_frac, cur_rem);
-    double raw_eta = cur_rem + future_eta;
+    double cur_rem_eff = 0.0;
+    double future_eta = 0.0;
+    smart_eta_stage__compute_stage_and_future(
+        e, cur_el, cur_frac, cur_rem, &cur_rem_eff, &future_eta, &e->last_scale
+    );
+    double raw_eta = cur_rem_eff + future_eta;
 
     if (e->smoothness > 0.0 && e->has_eta && dt > 0.0) {
         double expected = e->disp_eta - dt;
@@ -1706,7 +2246,12 @@ static inline bool smart_eta_stage_predict(
     double cur_el = t - e->active_start_t;
     if (cur_el < 0.0) cur_el = 0.0;
     double cur_frac = smart_eta_progress(&e->active_eta);
-    double eta = cur_rem + smart_eta_stage__compute_future_eta(e, cur_el, cur_frac, cur_rem);
+    double cur_rem_eff = 0.0;
+    double future_eta = 0.0;
+    smart_eta_stage__compute_stage_and_future(
+        e, cur_el, cur_frac, cur_rem, &cur_rem_eff, &future_eta, NULL
+    );
+    double eta = cur_rem_eff + future_eta;
     if (out_eta) *out_eta = eta;
     return true;
 }
@@ -1730,9 +2275,11 @@ static inline size_t smart_eta_stage_format_eta(
 #if !defined(SMART_ETA_NO_CPP) && (__cplusplus >= 201703L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L))
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if !defined(SMART_ETA_NO_EXCEPTIONS) && \
@@ -1763,11 +2310,30 @@ struct Snapshot {
     bool is_stalled = false;
     bool is_finished = false;
     std::string eta_formatted = "--:--";
+    bool is_paused = false;
+    std::optional<double> eta_p10{};
+    std::optional<double> eta_p90{};
 };
 
 [[nodiscard]] inline std::string format_eta(std::optional<double> seconds) {
     char buf[48];
     size_t len = ::smart_eta_format_eta(seconds.value_or(0.0), seconds.has_value(), buf, sizeof(buf));
+    return std::string(buf, len);
+}
+
+[[nodiscard]] inline std::string format_eta_range(
+    std::optional<double> low,
+    std::optional<double> high
+) {
+    char buf[96];
+    bool has_b = low.has_value() && high.has_value();
+    size_t len = ::smart_eta_format_eta_range(
+        low.value_or(0.0),
+        high.value_or(0.0),
+        has_b,
+        buf,
+        sizeof(buf)
+    );
     return std::string(buf, len);
 }
 
@@ -1886,6 +2452,25 @@ public:
         return ::smart_eta_eta_seconds(&state_, &out) ? std::optional<double>(out) : std::nullopt;
     }
 
+    [[nodiscard]] std::optional<double> eta_p10() const noexcept {
+        double out = 0.0;
+        return ::smart_eta_eta_p10(&state_, &out) ? std::optional<double>(out) : std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<double> eta_p90() const noexcept {
+        double out = 0.0;
+        return ::smart_eta_eta_p90(&state_, &out) ? std::optional<double>(out) : std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<std::pair<double, double>> eta_bounds() const noexcept {
+        double lo = 0.0;
+        double hi = 0.0;
+        if (::smart_eta_eta_bounds(&state_, &lo, &hi)) {
+            return std::make_pair(lo, hi);
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] std::optional<double> estimated_speed() const noexcept {
         double out = 0.0;
         return ::smart_eta_speed(&state_, &out) ? std::optional<double>(out) : std::nullopt;
@@ -1898,6 +2483,9 @@ public:
     }
 
     [[nodiscard]] std::string format_eta() const { return smart_eta::format_eta(eta_seconds()); }
+    [[nodiscard]] std::string format_eta_range() const {
+        return smart_eta::format_eta_range(eta_p10(), eta_p90());
+    }
     [[nodiscard]] std::string format_speed(const char *unit = "B") const {
         return smart_eta::format_speed(estimated_speed(), unit);
     }
@@ -1914,6 +2502,9 @@ public:
         s.is_stalled = is_stalled();
         s.is_finished = is_finished();
         s.eta_formatted = format_eta();
+        s.is_paused = is_paused();
+        s.eta_p10 = eta_p10();
+        s.eta_p90 = eta_p90();
         return s;
     }
 
@@ -2086,7 +2677,12 @@ public:
     [[nodiscard]] double elapsed() const noexcept { return ::smart_eta_mf_elapsed(&state_); }
 
     [[nodiscard]] std::vector<double> weights() const {
-        return std::vector<double>(state_.alpha, state_.alpha + state_.k);
+        std::vector<double> out;
+        out.reserve(state_.k);
+        for (size_t j = 0; j < state_.k; j++) {
+            out.push_back(std::exp(state_.theta[j]));
+        }
+        return out;
     }
 
     [[nodiscard]] std::string format_eta() const {

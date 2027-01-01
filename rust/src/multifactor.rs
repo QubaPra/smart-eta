@@ -5,9 +5,12 @@
 //! `[text_bytes, binary_bytes, media_bytes]` (compression), where 1D byte-only
 //! estimators fail when the workload mix changes mid-flight.
 //!
-//! Algorithm: Streak-CUSUM Adaptive Exponentiated Gradient in O(K) time and
-//! memory with zero matrices, zero linear solvers, and built-in stall and
-//! regime-shift handling.
+//! Algorithm (v1.3.0): 2-Streak Student-t Log-Space EKF (Diagonal O(K), zero
+//! matrices, zero linear solvers). Parameterizes factor costs as
+//! `alpha_j = exp(theta_j)` so costs stay strictly positive without NNLS, uses
+//! exact Student-t redescending weights to suppress single-tick outliers (e.g.
+//! antivirus locks), and opens process noise via a 2-streak CUSUM gate on
+//! sustained speed shifts (e.g. USB RAM-cache cliffs or thermal throttling).
 
 use std::fmt;
 use std::time::Instant;
@@ -15,25 +18,29 @@ use std::time::Instant;
 use crate::{format_eta, SmartEtaError};
 
 // Core tuned constants (shared across all language ports)
-const BASE_LR: f64 = 0.35;
-const MAX_LR: f64 = 0.85;
-const FRESH_BOOST: f64 = 2.2;
-const FRESH_DECAY: f64 = 25.0;
-const STREAK_DECAY: f64 = 0.45;
+const R0: f64 = 0.04;
+const NU: f64 = 3.0;
+const Q_BASE: f64 = 0.0012;
+const Q_SHIFT: f64 = 0.30;
+const V_INIT: f64 = 1.8;
+const V_MIN: f64 = 0.008;
+const V_MAX: f64 = 4.0;
+const EPS_MIX: f64 = 0.06;
+const CUSUM_CLIP: f64 = 0.70;
 const CUSUM_THRESH: f64 = 0.20;
 const CUSUM_DRIFT: f64 = 0.18;
-const CUSUM_SCALE: f64 = 1.4;
+const CUSUM_DECAY: f64 = 0.35;
+const CUSUM_DEADZONE: f64 = 0.72;
+const CUSUM_SCALE: f64 = 1.15;
 const CUSUM_CAP: f64 = 4.0;
-const RAW_LR_CLIP: f64 = 1.2;
-const BASE_ERR_CLIP: f64 = 0.45;
-const SHIFT_ERR_CLIP: f64 = 0.95;
 const STEP_CLIP: f64 = 1.2;
-const PRED_SHARE_W: f64 = 0.65;
-const DU_SHARE_W: f64 = 0.35;
 const MIN_ALPHA: f64 = 1e-6;
 const MAX_ALPHA: f64 = 1e8;
-const STALL_THRESHOLD: f64 = 2.0;
+const DUTY_TAU: f64 = 40.0;
 const MIN_DUTY: f64 = 0.25;
+const STALL_THRESHOLD: f64 = 2.0;
+const LOMAX_ALPHA: f64 = 2.5;
+const LOMAX_DENOM: f64 = 2.5;
 
 fn validate_finite_pos(val: f64, err: SmartEtaError) -> Result<f64, SmartEtaError> {
     if !val.is_finite() || val <= 0.0 {
@@ -107,11 +114,13 @@ pub struct MultiFactorEta {
     last_t: f64,
     completed: Vec<f64>,
     prev_u: Vec<f64>,
+    theta: Vec<f64>,
     alpha: Vec<f64>,
-    dim_obs: Vec<f64>,
+    v_diag: Vec<f64>,
     initialized: bool,
     active_time: f64,
     stall_time: f64,
+    duty_ema: f64,
     cusum_pos: f64,
     cusum_neg: f64,
     disp_eta: Option<f64>,
@@ -182,11 +191,13 @@ impl MultiFactorEta {
             last_t: now,
             completed: Vec::new(),
             prev_u: Vec::new(),
+            theta: Vec::new(),
             alpha: Vec::new(),
-            dim_obs: Vec::new(),
+            v_diag: Vec::new(),
             initialized: false,
             active_time: 0.0,
             stall_time: 0.0,
+            duty_ema: 1.0,
             cusum_pos: 0.0,
             cusum_neg: 0.0,
             disp_eta: None,
@@ -201,6 +212,7 @@ impl MultiFactorEta {
     }
 
     fn init_state(&mut self, init_vals: &[f64], now: f64) {
+        let init_th = 10.0_f64.ln();
         self.origin = Instant::now();
         self.start_time = now;
         self.last_t = now;
@@ -210,11 +222,13 @@ impl MultiFactorEta {
         self.prev_u = (0..self.k)
             .map(|j| self.completed[j] / self.totals[j])
             .collect();
-        self.alpha = vec![10.0; self.k];
-        self.dim_obs = vec![0.0; self.k];
+        self.theta = vec![init_th; self.k];
+        self.alpha = vec![init_th.exp(); self.k];
+        self.v_diag = vec![V_INIT; self.k];
         self.initialized = false;
         self.active_time = 0.0;
         self.stall_time = 0.0;
+        self.duty_ema = 1.0;
         self.cusum_pos = 0.0;
         self.cusum_neg = 0.0;
         self.is_done = (0..self.k).all(|j| self.completed[j] >= self.totals[j]);
@@ -293,9 +307,12 @@ impl MultiFactorEta {
         for &t in totals {
             new_totals.push(validate_finite_pos(t, SmartEtaError::InvalidTotal)?);
         }
+        let lo_theta = MIN_ALPHA.ln();
+        let hi_theta = MAX_ALPHA.ln();
         for (j, &new_t) in new_totals.iter().enumerate() {
             let scale_ratio = new_t / self.totals[j];
-            self.alpha[j] = (self.alpha[j] * scale_ratio).clamp(MIN_ALPHA, MAX_ALPHA);
+            self.theta[j] = (self.theta[j] + scale_ratio.ln()).clamp(lo_theta, hi_theta);
+            self.alpha[j] = self.theta[j].exp();
             self.totals[j] = new_t;
             self.prev_u[j] = (self.completed[j] / self.totals[j]).min(1.0);
         }
@@ -415,16 +432,22 @@ impl MultiFactorEta {
         self.prev_u = u;
 
         let du_sum: f64 = du.iter().sum();
+        let a_duty = 1.0 - (-dt / DUTY_TAU).exp();
         if du_sum <= 1e-12 {
             self.stall_time += dt;
+            self.duty_ema *= 1.0 - a_duty;
             self.is_stalled = self.stall_time >= STALL_THRESHOLD;
         } else {
             self.active_time += dt;
             self.stall_time = 0.0;
+            self.duty_ema = (1.0 - a_duty) * self.duty_ema + a_duty;
             self.is_stalled = false;
+
             if !self.initialized {
                 let init_a = (dt / du_sum).clamp(MIN_ALPHA, MAX_ALPHA);
-                self.alpha.fill(init_a);
+                let init_th = init_a.ln();
+                self.theta.fill(init_th);
+                self.alpha.fill(init_th.exp());
                 self.initialized = true;
             }
 
@@ -432,34 +455,57 @@ impl MultiFactorEta {
                 .map(|j| self.alpha[j] * du[j])
                 .sum::<f64>()
                 .max(1e-9);
-            let raw_log_err = (dt / pred_dt).ln();
+            let e_t = (dt / pred_dt).ln();
 
-            let clipped_lr = raw_log_err.clamp(-RAW_LR_CLIP, RAW_LR_CLIP);
-            if clipped_lr > CUSUM_THRESH {
-                self.cusum_pos = (self.cusum_pos + clipped_lr - CUSUM_DRIFT).min(CUSUM_CAP);
-                self.cusum_neg *= STREAK_DECAY;
-            } else if clipped_lr < -CUSUM_THRESH {
-                self.cusum_neg = (self.cusum_neg - clipped_lr - CUSUM_DRIFT).min(CUSUM_CAP);
-                self.cusum_pos *= STREAK_DECAY;
+            // 2-Streak CUSUM gate: single outlier stays below deadzone -> shift = 0.0
+            let c_lr = e_t.clamp(-CUSUM_CLIP, CUSUM_CLIP);
+            if c_lr > CUSUM_THRESH {
+                self.cusum_pos = (self.cusum_pos + c_lr - CUSUM_DRIFT).min(CUSUM_CAP);
+                self.cusum_neg *= CUSUM_DECAY;
+            } else if c_lr < -CUSUM_THRESH {
+                self.cusum_neg = (self.cusum_neg - c_lr - CUSUM_DRIFT).min(CUSUM_CAP);
+                self.cusum_pos *= CUSUM_DECAY;
             } else {
-                self.cusum_pos *= STREAK_DECAY;
-                self.cusum_neg *= STREAK_DECAY;
+                self.cusum_pos *= CUSUM_DECAY;
+                self.cusum_neg *= CUSUM_DECAY;
             }
 
-            let shift = (self.cusum_pos.max(self.cusum_neg) / CUSUM_SCALE).min(1.0);
-            let clip_val = BASE_ERR_CLIP + SHIFT_ERR_CLIP * shift;
-            let log_err = raw_log_err.clamp(-clip_val, clip_val);
-            let lr = BASE_LR + (MAX_LR - BASE_LR) * shift;
+            let peak_c = self.cusum_pos.max(self.cusum_neg);
+            let shift = ((peak_c - CUSUM_DEADZONE) / CUSUM_SCALE).clamp(0.0, 1.0);
 
-            for (j, &du_j) in du.iter().enumerate() {
-                let pred_share = (self.alpha[j] * du_j) / pred_dt;
-                let du_share = du_j / du_sum;
-                let share = PRED_SHARE_W * pred_share + DU_SHARE_W * du_share;
-                let fresh_mult =
-                    1.0 + (FRESH_BOOST - 1.0) / (1.0 + self.dim_obs[j] * FRESH_DECAY);
-                let step = (lr * log_err * share * fresh_mult).clamp(-STEP_CLIP, STEP_CLIP);
-                self.alpha[j] = (self.alpha[j] * step.exp()).clamp(MIN_ALPHA, MAX_ALPHA);
-                self.dim_obs[j] += du_j;
+            let h: Vec<f64> = (0..self.k)
+                .map(|j| {
+                    (1.0 - EPS_MIX) * ((self.alpha[j] * du[j]) / pred_dt)
+                        + EPS_MIX * (du[j] / du_sum)
+                })
+                .collect();
+
+            let mut q_vec = vec![0.0; self.k];
+            let mut hq = 0.0;
+            for j in 0..self.k {
+                let vj = (self.v_diag[j] + Q_BASE * h[j] + Q_SHIFT * shift).min(V_MAX);
+                self.v_diag[j] = vj;
+                let qj = vj * h[j];
+                q_vec[j] = qj;
+                hq += h[j] * qj;
+            }
+
+            let s0 = hq + R0;
+            let w_rob = ((NU + 1.0) / (NU + (e_t * e_t) / s0.max(1e-9))).powf(1.0 - shift);
+            let r_eff = R0 / w_rob.max(0.015);
+
+            let s_tot = hq + r_eff;
+            if s_tot > 1e-12 {
+                let lo_theta = MIN_ALPHA.ln();
+                let hi_theta = MAX_ALPHA.ln();
+                for (j, &qj) in q_vec.iter().enumerate() {
+                    let k_gain = qj / s_tot;
+                    let step = (k_gain * e_t).clamp(-STEP_CLIP, STEP_CLIP);
+                    self.theta[j] = (self.theta[j] + step).clamp(lo_theta, hi_theta);
+                    self.alpha[j] = self.theta[j].exp();
+                    self.v_diag[j] = (self.v_diag[j] - (qj * qj) / s_tot)
+                        .clamp(V_MIN, V_MAX);
+                }
             }
         }
 
@@ -470,10 +516,9 @@ impl MultiFactorEta {
         let mut raw_eta: f64 = (0..self.k)
             .map(|j| self.alpha[j] * (1.0 - self.prev_u[j]).max(0.0))
             .sum();
-        let elapsed = t - self.start_time;
-        if self.stall_time > 0.0 && self.active_time > 0.5 && elapsed > 0.0 {
-            let duty = (self.active_time / elapsed).max(MIN_DUTY);
-            raw_eta /= duty;
+        raw_eta /= self.duty_ema.max(MIN_DUTY);
+        if self.stall_time >= STALL_THRESHOLD {
+            raw_eta += (LOMAX_ALPHA + self.stall_time) / LOMAX_DENOM;
         }
 
         self.raw_eta = Some(raw_eta);
@@ -584,7 +629,7 @@ impl MultiFactorEta {
         (self.last_t - self.start_time).max(0.0)
     }
 
-    /// Current estimated total seconds per full dimension (alpha vector).
+    /// Current estimated total seconds per full dimension (`alpha = exp(theta)` vector).
     #[must_use]
     #[inline]
     pub fn weights(&self) -> &[f64] {

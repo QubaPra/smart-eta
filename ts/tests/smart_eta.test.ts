@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { SmartETA, formatEta, formatSpeed } from "../src/index.ts";
+import { SmartETA, formatEta, formatEtaRange, formatSpeed } from "../src/index.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const VECTORS_PATH = resolve(__dirname, "../../spec/test_vectors.json");
@@ -14,6 +14,9 @@ interface VectorStep {
   timestamp: number;
   expected_eta: number | null;
   expected_formatted: string;
+  expected_p10: number | null;
+  expected_p90: number | null;
+  expected_range: string;
 }
 
 interface VectorCase {
@@ -40,13 +43,30 @@ test("exact 1:1 parity against spec/test_vectors.json (Python <-> TypeScript)", 
       const out = eta.update(step.completed, step.timestamp);
       if (step.expected_eta === null) {
         assert.equal(out, null, `${c.name} @ t=${step.timestamp}`);
+        assert.equal(eta.etaP10, null, `${c.name} p10 @ t=${step.timestamp}`);
+        assert.equal(eta.etaP90, null, `${c.name} p90 @ t=${step.timestamp}`);
+        assert.equal(eta.etaBounds(), null, `${c.name} bounds @ t=${step.timestamp}`);
       } else {
         assert.notEqual(out, null, `${c.name} @ t=${step.timestamp}`);
         const diff = Math.abs((out as number) - step.expected_eta);
         const tol = Math.max(1e-6, Math.abs(step.expected_eta) * 1e-6);
         assert.ok(diff <= tol, `${c.name} @ t=${step.timestamp}: got ${out}, expected ${step.expected_eta}`);
+
+        assert.notEqual(eta.etaP10, null, `${c.name} p10 @ t=${step.timestamp}`);
+        assert.notEqual(eta.etaP90, null, `${c.name} p90 @ t=${step.timestamp}`);
+        const expP10 = step.expected_p10 as number;
+        const expP90 = step.expected_p90 as number;
+        const diffP10 = Math.abs((eta.etaP10 as number) - expP10);
+        const tolP10 = Math.max(1e-6, Math.abs(expP10) * 1e-6);
+        assert.ok(diffP10 <= tolP10, `${c.name} p10 @ t=${step.timestamp}: got ${eta.etaP10}, expected ${expP10}`);
+        const diffP90 = Math.abs((eta.etaP90 as number) - expP90);
+        const tolP90 = Math.max(1e-6, Math.abs(expP90) * 1e-6);
+        assert.ok(diffP90 <= tolP90, `${c.name} p90 @ t=${step.timestamp}: got ${eta.etaP90}, expected ${expP90}`);
+        const bounds = eta.etaBounds();
+        assert.ok(bounds !== null && bounds[0] === eta.etaP10 && bounds[1] === eta.etaP90 && bounds[0] <= bounds[1]);
       }
       assert.equal(eta.formatEta(), step.expected_formatted, `${c.name} format @ t=${step.timestamp}`);
+      assert.equal(eta.formatEtaRange(), step.expected_range, `${c.name} range @ t=${step.timestamp}`);
     }
   }
 });
@@ -153,6 +173,14 @@ test("standalone formatEta / formatSpeed boundaries, toJSON, and toString", () =
   assert.equal(formatEta(86399.9), "1d 00h");
   assert.equal(formatEta(90000), "1d 01h");
 
+  assert.equal(formatEtaRange(null, 10), "--:--");
+  assert.equal(formatEtaRange(10, null), "--:--");
+  assert.equal(formatEtaRange(Number.NaN, 10), "--:--");
+  assert.equal(formatEtaRange(10, Number.POSITIVE_INFINITY), "--:--");
+  assert.equal(formatEtaRange(0, 0), "0s");
+  assert.equal(formatEtaRange(5, 5.2), "5s");
+  assert.equal(formatEtaRange(75, 130), "1m 15s - 2m 10s");
+
   assert.equal(formatSpeed(null), "-- B/s");
   assert.equal(formatSpeed(Number.NaN), "-- B/s");
   assert.equal(formatSpeed(500), "500.0 B/s");
@@ -164,10 +192,16 @@ test("standalone formatEta / formatSpeed boundaries, toJSON, and toString", () =
   const eta = new SmartETA(100, { startTime: 0 });
   eta.update(50, 1.0);
   assert.ok(eta.toString().includes("SmartETA("));
-  assert.equal(Object.isFrozen(eta.snapshot()), true);
+  const snap = eta.snapshot();
+  assert.equal(Object.isFrozen(snap), true);
+  assert.equal(snap.etaP10, eta.etaP10);
+  assert.equal(snap.etaP90, eta.etaP90);
+  assert.ok(snap.etaP10 !== null && snap.etaP90 !== null && snap.etaP10 <= snap.etaP90);
   // toJSON exposes clean snapshot, never private _numF/_denF fields
   const serialized = JSON.parse(JSON.stringify(eta)) as Record<string, unknown>;
   assert.equal(serialized.completed, 50);
+  assert.equal("etaP10" in serialized, true);
+  assert.equal("etaP90" in serialized, true);
   assert.equal("_numF" in serialized, false);
 });
 
@@ -194,8 +228,20 @@ test("v1.1.0: initial offset, pause/resume, setTotal, and side-effect-free predi
 
   const dyn = new SmartETA(null, { startTime: 0 });
   assert.equal(dyn.update(100, 10), null);
+  assert.equal(dyn.etaP10, null);
+  assert.equal(dyn.etaP90, null);
+  assert.equal(dyn.etaBounds(), null);
+  assert.equal(dyn.formatEtaRange(), "--:--");
   const eDyn = dyn.setTotal(500);
   assert.ok(eDyn !== null && eDyn >= 35 && eDyn <= 45);
+  const dynBounds = dyn.etaBounds();
+  assert.ok(dynBounds !== null && dynBounds[0] > 0 && dynBounds[0] <= eDyn && eDyn <= dynBounds[1]);
   assert.equal(dyn.setTotal(50), 0);
+  assert.equal(dyn.etaP10, 0);
+  assert.equal(dyn.etaP90, 0);
+  assert.equal(dyn.formatEtaRange(), "0s");
   assert.equal(dyn.isFinished, true);
+  assert.equal(dyn.setTotal(null), null);
+  assert.equal(dyn.etaP10, null);
+  assert.equal(dyn.etaP90, null);
 });

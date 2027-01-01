@@ -23,9 +23,9 @@ use smart_eta::{SmartEta, SmartEtaOptions, MultiFactorEta, StageEta, StageEtaOpt
 let opts = SmartEtaOptions::new().with_smoothness(0.35);
 let mut eta = SmartEta::with_options(5_000_000_000.0, opts);
 eta.advance(50_000_000.0);
-println!("{:.1}% | ETA: {} | {}", eta.progress() * 100.0, eta.format_eta(), eta.format_speed("B"));
+println!("{:.1}% | ETA: {} (range: {}) | {}", eta.progress() * 100.0, eta.format_eta(), eta.format_eta_range(), eta.format_speed("B"));
 
-// Multi-factor (e.g. [bytes, files]) in O(K) time
+// Multi-factor (e.g. [bytes, files]) in O(K) time (2-Streak Student-t Log-EKF)
 let mut mf = MultiFactorEta::new(&[total_bytes, total_files]).unwrap();
 mf.advance(&[chunk_bytes, files_done]).unwrap();
 

@@ -113,17 +113,24 @@ public final class SmartEtaTest {
                     .minUpdateInterval(parseDouble(json, miP));
             SmartEta eta = new SmartEta(parseDouble(json, totP), opts);
 
-            int sc = stepsP;
+            int sc = stepsP + 1;
             while (sc < arrEnd) {
-                int compP = findKey(json, sc, arrEnd, "completed");
-                if (compP < 0) break;
-                int tsP = findKey(json, compP, arrEnd, "timestamp");
-                int expP = findKey(json, tsP, arrEnd, "expected_eta");
-                int fmtP = findKey(json, expP, arrEnd, "expected_formatted");
+                int objStart = json.indexOf('{', sc);
+                if (objStart < 0 || objStart >= arrEnd) break;
+                int objEnd = findMatchingBracket(json, objStart, '{', '}');
+
+                int compP = findKey(json, objStart, objEnd, "completed");
+                int tsP = findKey(json, objStart, objEnd, "timestamp");
+                int expP = findKey(json, objStart, objEnd, "expected_eta");
+                int fmtP = findKey(json, objStart, objEnd, "expected_formatted");
+                int p10P = findKey(json, objStart, objEnd, "expected_p10");
+                int p90P = findKey(json, objStart, objEnd, "expected_p90");
+                int rngP = findKey(json, objStart, objEnd, "expected_range");
 
                 double completed = parseDouble(json, compP);
                 double ts = parseDouble(json, tsP);
                 String wantFmt = parseString(json, fmtP);
+                String wantRange = parseString(json, rngP);
 
                 Double gotEta = eta.update(completed, ts);
                 if (json.startsWith("null", expP)) {
@@ -137,8 +144,32 @@ public final class SmartEtaTest {
                 String gotFmt = eta.formatEta();
                 check(wantFmt.equals(gotFmt),
                         name + " t=" + ts + " fmt got=" + gotFmt + " want=" + wantFmt);
+
+                Double gotP10 = eta.getEtaP10();
+                Double gotP90 = eta.getEtaP90();
+                double[] bounds = eta.getEtaBounds();
+                if (json.startsWith("null", p10P)) {
+                    check(gotP10 == null && gotP90 == null && bounds == null,
+                            name + " t=" + ts + " expected null bounds");
+                } else {
+                    double wantP10 = parseDouble(json, p10P);
+                    double wantP90 = parseDouble(json, p90P);
+                    check(gotP10 != null && Math.abs(gotP10 - wantP10) <= 1e-6,
+                            name + " t=" + ts + " p10 got=" + gotP10 + " want=" + wantP10);
+                    check(gotP90 != null && Math.abs(gotP90 - wantP90) <= 1e-6,
+                            name + " t=" + ts + " p90 got=" + gotP90 + " want=" + wantP90);
+                    check(bounds != null && bounds.length == 2
+                            && Math.abs(bounds[0] - wantP10) <= 1e-6
+                            && Math.abs(bounds[1] - wantP90) <= 1e-6,
+                            name + " t=" + ts + " getEtaBounds mismatch");
+                }
+
+                String gotRange = eta.formatEtaRange();
+                check(wantRange.equals(gotRange),
+                        name + " t=" + ts + " range got=" + gotRange + " want=" + wantRange);
+
                 steps++;
-                sc = fmtP + 1;
+                sc = objEnd + 1;
             }
             cases++;
             cur = arrEnd + 1;
@@ -532,6 +563,11 @@ public final class SmartEtaTest {
             check("1d 00h".equals(SmartEta.formatEta(86399.9)), "86399.9");
             check("1d 01h".equals(SmartEta.formatEta(90000.0)), "90000");
 
+            check("--:--".equals(SmartEta.formatEtaRange((Double) null, null)), "null range");
+            check("--:--".equals(SmartEta.formatEtaRange(Double.NaN, 10.0)), "NaN range");
+            check("10s".equals(SmartEta.formatEtaRange(10.0, 10.2)), "collapsed range");
+            check("31s - 3m 25s".equals(SmartEta.formatEtaRange(31.0, 205.0)), "normal range");
+
             check("-- B/s".equals(SmartEta.formatSpeed(null, "B")), "null speed B");
             check("-- items/s".equals(SmartEta.formatSpeed(null, "items")), "null speed items");
             check("0.0 B/s".equals(SmartEta.formatSpeed(-0.0, "B")), "-0.0 speed");
@@ -545,6 +581,7 @@ public final class SmartEtaTest {
             SmartEta.Snapshot sa = a.snapshot();
             SmartEta.Snapshot sb = b.snapshot();
             check(sa.equals(sb) && sa.hashCode() == sb.hashCode(), "Snapshot equality");
+            check(sa.etaP10 != null && sa.etaP90 != null && sa.etaP10 <= sa.etaP90, "Snapshot bounds");
             check(sa.toString().contains("50.0%"), "Snapshot dot decimal");
             check(a.toString().contains("50.0%"), "SmartEta dot decimal");
             Long ms = a.getEtaMillis();

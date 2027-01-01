@@ -1,7 +1,8 @@
 //! Cross-language 1:1 parity test against `../spec/test_vectors.json` (excluded from crates.io tarball).
 
 use smart_eta::{
-    MultiFactorEta, MultiFactorEtaOptions, SmartEta, SmartEtaOptions, StageEta, StageEtaOptions,
+    format_eta_range, MultiFactorEta, MultiFactorEtaOptions, SmartEta, SmartEtaOptions, StageEta,
+    StageEtaOptions,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -192,6 +193,52 @@ fn exact_1_to_1_parity_with_python_and_ts_vectors() {
                 _ => panic!("unexpected expected_eta type"),
             }
             assert_eq!(eta.format_eta(), expected_fmt, "{name} format @ t={ts}");
+
+            let p10 = eta.eta_p10();
+            let p90 = eta.eta_p90();
+            let snap = eta.snapshot();
+            assert_eq!(snap.eta_p10, p10, "{name} snapshot p10 @ t={ts}");
+            assert_eq!(snap.eta_p90, p90, "{name} snapshot p90 @ t={ts}");
+
+            match step.get("expected_p10").unwrap() {
+                JsonVal::Null => assert!(p10.is_none(), "{name} p10 @ t={ts}"),
+                JsonVal::Num(exp) => {
+                    let got = p10.unwrap_or_else(|| panic!("{name} p10 @ t={ts} returned None"));
+                    let diff = (got - exp).abs();
+                    let tol = (exp.abs() * 1e-6).max(1e-6);
+                    assert!(diff <= tol, "{name} p10 @ t={ts}: got {got}, expected {exp}");
+                }
+                _ => panic!("unexpected expected_p10 type"),
+            }
+
+            match step.get("expected_p90").unwrap() {
+                JsonVal::Null => assert!(p90.is_none(), "{name} p90 @ t={ts}"),
+                JsonVal::Num(exp) => {
+                    let got = p90.unwrap_or_else(|| panic!("{name} p90 @ t={ts} returned None"));
+                    let diff = (got - exp).abs();
+                    let tol = (exp.abs() * 1e-6).max(1e-6);
+                    assert!(diff <= tol, "{name} p90 @ t={ts}: got {got}, expected {exp}");
+                }
+                _ => panic!("unexpected expected_p90 type"),
+            }
+
+            let expected_bounds = match (p10, p90) {
+                (Some(lo), Some(hi)) => Some((lo, hi)),
+                _ => None,
+            };
+            assert_eq!(eta.eta_bounds(), expected_bounds, "{name} bounds @ t={ts}");
+
+            let expected_range = step.get("expected_range").unwrap().as_str().unwrap();
+            assert_eq!(
+                eta.format_eta_range(),
+                expected_range,
+                "{name} range @ t={ts}"
+            );
+            assert_eq!(
+                format_eta_range(p10, p90),
+                expected_range,
+                "{name} standalone range @ t={ts}"
+            );
         }
     }
 }

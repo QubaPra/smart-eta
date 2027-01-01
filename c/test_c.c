@@ -164,12 +164,17 @@ static void test_parity_spec_vectors(void) {
             const char *ts_p = find_key(comp_p, arr_end, "timestamp");
             const char *exp_p = find_key(ts_p, arr_end, "expected_eta");
             const char *fmt_p = find_key(exp_p, arr_end, "expected_formatted");
-            ASSERT(fmt_p != NULL, "expected_formatted");
+            const char *p10_p = find_key(fmt_p, arr_end, "expected_p10");
+            const char *p90_p = find_key(p10_p, arr_end, "expected_p90");
+            const char *rng_p = find_key(p90_p, arr_end, "expected_range");
+            ASSERT(fmt_p != NULL && p10_p != NULL && p90_p != NULL && rng_p != NULL, "step fields");
 
             double completed = parse_double(comp_p);
             double timestamp = parse_double(ts_p);
             char expected_fmt[64];
+            char expected_rng[64];
             parse_string(fmt_p, expected_fmt, sizeof(expected_fmt));
+            parse_string(rng_p, expected_rng, sizeof(expected_rng));
 
             double got_eta = 0.0;
             bool has_eta = smart_eta_update(&est, completed, timestamp, &got_eta);
@@ -178,7 +183,7 @@ static void test_parity_spec_vectors(void) {
             } else {
                 double want_eta = parse_double(exp_p);
                 if (!has_eta || fabs(got_eta - want_eta) > 1e-6) {
-                    fprintf(stderr, "Case %s t=%g: got=%g want=%g\n", name, timestamp, got_eta, want_eta);
+                    fprintf(stderr, "Case %s t=%g: got=%.9f want=%.9f\n", name, timestamp, got_eta, want_eta);
                     exit(1);
                 }
             }
@@ -189,8 +194,38 @@ static void test_parity_spec_vectors(void) {
                 fprintf(stderr, "Case %s t=%g: fmt got='%s' want='%s'\n", name, timestamp, got_fmt, expected_fmt);
                 exit(1);
             }
+
+            double got_p10 = 0.0;
+            double got_p90 = 0.0;
+            bool has_bounds = smart_eta_eta_bounds(&est, &got_p10, &got_p90);
+            if (strncmp(p10_p, "null", 4) == 0) {
+                ASSERT(!has_bounds, "expected null bounds");
+                ASSERT(!smart_eta_eta_p10(&est, NULL) && !smart_eta_eta_p90(&est, NULL), "expected null p10/p90");
+            } else {
+                double want_p10 = parse_double(p10_p);
+                double want_p90 = parse_double(p90_p);
+                if (!has_bounds || fabs(got_p10 - want_p10) > 1e-6 || fabs(got_p90 - want_p90) > 1e-6) {
+                    fprintf(
+                        stderr,
+                        "Case %s t=%g bounds: got=(%.9f, %.9f) want=(%.9f, %.9f)\n",
+                        name, timestamp, got_p10, got_p90, want_p10, want_p90
+                    );
+                    exit(1);
+                }
+                double p10_single = 0.0, p90_single = 0.0;
+                ASSERT(smart_eta_eta_p10(&est, &p10_single) && p10_single == got_p10, "p10 getter");
+                ASSERT(smart_eta_eta_p90(&est, &p90_single) && p90_single == got_p90, "p90 getter");
+            }
+
+            char got_rng[64];
+            smart_eta_format_eta_range(got_p10, got_p90, has_bounds, got_rng, sizeof(got_rng));
+            if (strcmp(got_rng, expected_rng) != 0) {
+                fprintf(stderr, "Case %s t=%g: range got='%s' want='%s'\n", name, timestamp, got_rng, expected_rng);
+                exit(1);
+            }
+
             step_count++;
-            sc = fmt_p + 1;
+            sc = rng_p + 1;
         }
         case_count++;
         cur = arr_end + 1;
@@ -523,6 +558,15 @@ static void test_edge_cases_and_formatting(void) {
     ASSERT(strcmp(buf, "1d 00h") == 0, "86399.9");
     smart_eta_format_eta(90000.0, true, buf, sizeof(buf));
     ASSERT(strcmp(buf, "1d 01h") == 0, "90000");
+
+    smart_eta_format_eta_range(0.0, 0.0, false, buf, sizeof(buf));
+    ASSERT(strcmp(buf, "--:--") == 0, "no bounds range");
+    smart_eta_format_eta_range((double)NAN, 10.0, true, buf, sizeof(buf));
+    ASSERT(strcmp(buf, "--:--") == 0, "nan bounds range");
+    smart_eta_format_eta_range(10.0, 10.2, true, buf, sizeof(buf));
+    ASSERT(strcmp(buf, "10s") == 0, "equal rounded bounds range");
+    smart_eta_format_eta_range(30.8, 204.7, true, buf, sizeof(buf));
+    ASSERT(strcmp(buf, "31s - 3m 25s") == 0, "distinct bounds range");
 
     smart_eta_format_speed(0.0, false, "B", buf, sizeof(buf));
     ASSERT(strcmp(buf, "-- B/s") == 0, "no speed B");

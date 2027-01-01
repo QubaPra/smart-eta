@@ -21,9 +21,9 @@ import { SmartETA, MultiFactorETA, StageETA } from "@qubapra/smart-eta";
 
 const eta = new SmartETA(5_000_000_000, { smoothness: 0.0 });
 eta.advance(chunk.byteLength);
-console.log(`${(eta.progress * 100).toFixed(1)}% | ETA: ${eta.formatEta()} | ${eta.formatSpeed()}`);
+console.log(`${(eta.progress * 100).toFixed(1)}% | ETA: ${eta.formatEta()} (range: ${eta.formatEtaRange()}) | ${eta.formatSpeed()}`);
 
-// Multi-factor (e.g. [bytes, files]) in O(K) time
+// Multi-factor (e.g. [bytes, files]) in O(K) time (2-Streak Student-t Log-EKF)
 const mf = new MultiFactorETA([totalBytes, totalFiles]);
 mf.advance([chunkBytes, filesDone]);
 

@@ -45,9 +45,38 @@ const (
 	stallBeta       = 2.1296
 	stallDutyWeight = 0.2832
 	jensenBoost     = 0.0384
+	uncQUpInit      = 1.282 * 1.25
+	uncQLoInit      = 1.282 * 2.00
+	uncAciGammaS    = 0.12
+	uncAciGammaM    = 0.15
 )
 
-var byteSuffixes = [5]string{"B/s", "KB/s", "MB/s", "GB/s", "TB/s"}
+var (
+	byteSuffixes = [5]string{"B/s", "KB/s", "MB/s", "GB/s", "TB/s"}
+	lomaxP10Mult = math.Pow(1.0-0.10, -1.0/stallBeta) - 1.0
+	lomaxP90Mult = math.Pow(1.0-0.90, -1.0/stallBeta) - 1.0
+)
+
+func ouPhi(x float64) float64 {
+	if x < 1e-3 {
+		return 1.0 - 0.5*x + (x*x)/6.0
+	}
+	if x > 40.0 {
+		return 1.0 / x
+	}
+	return (1.0 - math.Exp(-x)) / x
+}
+
+func ouG(x float64) float64 {
+	if x < 0.02 {
+		return (2.0/3.0)*x - 0.5*x*x + (7.0/30.0)*x*x*x
+	}
+	if x > 35.0 {
+		return (2.0*x - 3.0) / (x * x)
+	}
+	ex := math.Exp(-x)
+	return (2.0*x - 3.0 + 4.0*ex - ex*ex) / (x * x)
+}
 
 // Validation errors returned by New and Reset.
 var (
@@ -114,6 +143,9 @@ type Snapshot struct {
 	IsStalled      bool     `json:"is_stalled"`
 	IsFinished     bool     `json:"is_finished"`
 	EtaFormatted   string   `json:"eta_formatted"`
+	ETAP10         float64  `json:"eta_p10"`
+	ETAP90         float64  `json:"eta_p90"`
+	HasBounds      bool     `json:"has_bounds"`
 }
 
 // String formats a Snapshot for concise human-readable logging.
@@ -137,6 +169,9 @@ type Estimator struct {
 	elapsedSeconds float64
 	hasEta         bool
 	etaSeconds     float64
+	hasBounds      bool
+	etaP10         float64
+	etaP90         float64
 	hasSpeed       bool
 	estimatedSpeed float64
 	isStalled      bool
@@ -185,6 +220,28 @@ type Estimator struct {
 	lowFlowT0   float64
 	lowFlowVEma float64
 	lowFlowVVar float64
+
+	uncBDc      float64
+	uncBDt      float64
+	uncMuX      float64
+	uncPrevXb   float64
+	uncHasXb    bool
+	uncSigX2    float64
+	uncSigDiff2 float64
+	uncNB       float64
+	uncTheta    float64
+	uncQUp      float64
+	uncQLo      float64
+	uncSlotSHas bool
+	uncSlotST   float64
+	uncSlotSC   float64
+	uncSlotSV   float64
+	uncSlotSSig float64
+	uncSlotMHas bool
+	uncSlotMT   float64
+	uncSlotMC   float64
+	uncSlotMV   float64
+	uncSlotMSig float64
 }
 
 // New creates a new Estimator with the given total work units and optional settings.
@@ -286,6 +343,9 @@ func (e *Estimator) initState(total float64, hasStartTime bool, startTime, initi
 		e.baseEta = 0.0
 		e.hasEta = true
 		e.etaSeconds = 0.0
+		e.hasBounds = true
+		e.etaP10 = 0.0
+		e.etaP90 = 0.0
 		e.hasSmoothEnd = true
 		e.smoothTEnd = st
 	} else {
@@ -293,6 +353,9 @@ func (e *Estimator) initState(total float64, hasStartTime bool, startTime, initi
 		e.baseEta = 0.0
 		e.hasEta = false
 		e.etaSeconds = 0.0
+		e.hasBounds = false
+		e.etaP10 = 0.0
+		e.etaP90 = 0.0
 		e.hasSmoothEnd = false
 		e.smoothTEnd = 0.0
 	}
@@ -331,6 +394,28 @@ func (e *Estimator) initState(total float64, hasStartTime bool, startTime, initi
 	e.elapsedSeconds = 0.0
 	e.hasSpeed = false
 	e.estimatedSpeed = 0.0
+
+	e.uncBDc = 0.0
+	e.uncBDt = 0.0
+	e.uncMuX = 0.0
+	e.uncPrevXb = 0.0
+	e.uncHasXb = false
+	e.uncSigX2 = 0.12
+	e.uncSigDiff2 = 0.015
+	e.uncNB = 0.0
+	e.uncTheta = 0.05
+	e.uncQUp = uncQUpInit
+	e.uncQLo = uncQLoInit
+	e.uncSlotSHas = false
+	e.uncSlotST = 0.0
+	e.uncSlotSC = 0.0
+	e.uncSlotSV = 0.0
+	e.uncSlotSSig = 0.06
+	e.uncSlotMHas = false
+	e.uncSlotMT = 0.0
+	e.uncSlotMC = 0.0
+	e.uncSlotMV = 0.0
+	e.uncSlotMSig = 0.06
 }
 
 // SetTotal dynamically updates total mid-run without resetting learned speed.
@@ -350,6 +435,9 @@ func (e *Estimator) SetTotal(total float64) (float64, bool, error) {
 		e.smoothTEnd = e.lastT
 		e.hasEta = true
 		e.etaSeconds = 0.0
+		e.hasBounds = true
+		e.etaP10 = 0.0
+		e.etaP90 = 0.0
 		return 0.0, true, nil
 	}
 
@@ -362,6 +450,7 @@ func (e *Estimator) SetTotal(total float64) (float64, bool, error) {
 			e.smoothTEnd = e.lastT + eta
 			e.hasEta = true
 			e.etaSeconds = eta
+			e.computeUncertaintyBounds(eta)
 			return eta, true, nil
 		}
 	}
@@ -405,6 +494,12 @@ func (e *Estimator) ResumeAt(timestamp float64) {
 	e.lowFlowT0 += pauseDur
 	if e.hasSmoothEnd {
 		e.smoothTEnd += pauseDur
+	}
+	if e.uncSlotSHas {
+		e.uncSlotST += pauseDur
+	}
+	if e.uncSlotMHas {
+		e.uncSlotMT += pauseDur
 	}
 	e.hasPaused = false
 }
@@ -505,6 +600,9 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 		e.baseEta = 0.0
 		e.hasEta = true
 		e.etaSeconds = 0.0
+		e.hasBounds = true
+		e.etaP10 = 0.0
+		e.etaP90 = 0.0
 		return 0.0, true
 	}
 
@@ -686,6 +784,9 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 		e.hasBase = false
 		e.hasEta = false
 		e.etaSeconds = 0.0
+		e.hasBounds = false
+		e.etaP10 = 0.0
+		e.etaP90 = 0.0
 		return 0.0, false
 	}
 
@@ -771,6 +872,9 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 			e.hasBase = false
 			e.hasEta = false
 			e.etaSeconds = 0.0
+			e.hasBounds = false
+			e.etaP10 = 0.0
+			e.etaP90 = 0.0
 			e.hasSpeed = false
 			e.estimatedSpeed = 0.0
 			return 0.0, false
@@ -785,6 +889,9 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 		e.hasBase = false
 		e.hasEta = false
 		e.etaSeconds = 0.0
+		e.hasBounds = false
+		e.etaP10 = 0.0
+		e.etaP90 = 0.0
 		return 0.0, false
 	}
 
@@ -793,7 +900,135 @@ func (e *Estimator) UpdateAt(completed, timestamp float64) (float64, bool) {
 	e.baseEta = etaOut
 	e.hasEta = true
 	e.etaSeconds = etaOut
+	e.updateUncertainty(timestamp, c, dc, dt, remaining, etaOut)
 	return etaOut, true
+}
+
+func (e *Estimator) computeUncertaintyBounds(etaVal float64) float64 {
+	el := e.elapsedSeconds
+	if el < 0.5 {
+		el = 0.5
+	}
+	hVal := etaVal
+	if hVal < 0.5 {
+		hVal = 0.5
+	}
+	sigCap := clamp(e.uncSigX2, 0.02, 2.0)
+	xH := e.uncTheta * hVal
+	varPath := sigCap * ouG(xH)
+	phiH := ouPhi(xH)
+	oneMinusPhi := 1.0 - phiH
+	varMean := (oneMinusPhi * oneMinusPhi) * (2.0 * sigCap / (e.uncTheta*el + 1.5))
+	varEarly := 0.08 * math.Exp(-el/12.0)
+	sigEta := math.Sqrt(math.Max(varPath+varMean+varEarly, 0.0025))
+
+	if e.isStalled {
+		stD := e.stallDur
+		stP10 := (stallAlpha + stD) * lomaxP10Mult
+		stP90 := (stallAlpha + stD) * lomaxP90Mult
+		remStall := (stallAlpha + stD) / math.Max(stallBeta-1.0, 0.25)
+		baseTr := math.Max(etaVal-remStall, 0.0)
+		e.etaP10 = baseTr*math.Exp(-e.uncQLo*sigEta) + stP10
+		e.etaP90 = baseTr*math.Exp(e.uncQUp*sigEta) + stP90
+	} else {
+		e.etaP10 = etaVal * math.Exp(-e.uncQLo*sigEta)
+		e.etaP90 = math.Min(etaVal*math.Exp(e.uncQUp*sigEta), 5.0*etaVal+60.0)
+	}
+	e.hasBounds = true
+	return sigEta
+}
+
+func (e *Estimator) updateUncertainty(t, c, dc, dt, remaining, etaOut float64) {
+	if dt > 0.0 && dc > 0.0 && !e.isStalled {
+		e.uncBDc += dc
+		e.uncBDt += dt
+		if e.uncBDt >= 1.0 {
+			vb := e.uncBDc / e.uncBDt
+			if vb < eps {
+				vb = eps
+			}
+			xb := math.Log(vb)
+			aMu := 1.0 - math.Exp(-e.uncBDt/60.0)
+			if !e.uncHasXb {
+				e.uncMuX = xb
+				e.uncHasXb = true
+			} else {
+				dx := xb - e.uncMuX
+				e.uncMuX += aMu * dx
+				e.uncSigX2 = (1.0-aMu)*e.uncSigX2 + aMu*math.Min(dx*dx, 4.0)
+				ddx := xb - e.uncPrevXb
+				e.uncSigDiff2 = (1.0-aMu)*e.uncSigDiff2 + aMu*math.Min((ddx*ddx)/e.uncBDt, 6.0)
+				e.uncNB += 1.0
+				thRaw := e.uncSigDiff2 / (2.0 * math.Max(e.uncSigX2, 0.02))
+				e.uncTheta = clamp((e.uncNB*thRaw+8.0*0.05)/(e.uncNB+8.0), 0.004, 0.80)
+			}
+			e.uncPrevXb = xb
+			e.uncBDc = 0.0
+			e.uncBDt = 0.0
+		}
+	}
+
+	sigEta := e.computeUncertaintyBounds(etaOut)
+	vPred := math.Max(remaining/math.Max(etaOut, 1e-6), eps)
+	sigSlot := sigEta
+	if sigSlot < 0.06 {
+		sigSlot = 0.06
+	}
+
+	// 2-slot O(1) Adaptive Conformal Inference (3s and 15s).
+	if !e.uncSlotSHas {
+		e.uncSlotSHas = true
+		e.uncSlotST = t
+		e.uncSlotSC = c
+		e.uncSlotSV = vPred
+		e.uncSlotSSig = sigSlot
+	} else if t-e.uncSlotST >= 3.0 {
+		vReal := (c - e.uncSlotSC) / (t - e.uncSlotST)
+		if vReal > eps {
+			zS := math.Log(e.uncSlotSV/vReal) / e.uncSlotSSig
+			missUp := 0.0
+			if zS > e.uncQUp {
+				missUp = 1.0
+			}
+			missLo := 0.0
+			if -zS > e.uncQLo {
+				missLo = 1.0
+			}
+			e.uncQUp = clamp(e.uncQUp+uncAciGammaS*(missUp-0.10), 0.70, 3.8)
+			e.uncQLo = clamp(e.uncQLo+uncAciGammaS*(missLo-0.10), 0.70, 3.8)
+		}
+		e.uncSlotST = t
+		e.uncSlotSC = c
+		e.uncSlotSV = vPred
+		e.uncSlotSSig = sigSlot
+	}
+
+	if !e.uncSlotMHas {
+		e.uncSlotMHas = true
+		e.uncSlotMT = t
+		e.uncSlotMC = c
+		e.uncSlotMV = vPred
+		e.uncSlotMSig = sigSlot
+	} else if t-e.uncSlotMT >= 15.0 {
+		vReal := (c - e.uncSlotMC) / (t - e.uncSlotMT)
+		if vReal > eps {
+			zM := math.Log(e.uncSlotMV/vReal) / e.uncSlotMSig
+			missUp := 0.0
+			if zM > e.uncQUp {
+				missUp = 1.0
+			}
+			missLo := 0.0
+			if -zM > e.uncQLo {
+				missLo = 1.0
+			}
+			e.uncQUp = clamp(e.uncQUp+uncAciGammaM*(missUp-0.10), 0.70, 3.8)
+			e.uncQLo = clamp(e.uncQLo+uncAciGammaM*(missLo-0.10), 0.70, 3.8)
+		}
+		e.uncSlotMT = t
+		e.uncSlotMC = c
+		e.uncSlotMV = vPred
+		e.uncSlotMSig = sigSlot
+	}
 }
 
 // Total returns the configured total work units.
@@ -822,6 +1057,30 @@ func (e *Estimator) EtaSeconds() (float64, bool) {
 		return 0.0, false
 	}
 	return e.etaSeconds, true
+}
+
+// ETAP10 returns the calibrated 10th-percentile (optimistic) ETA bound in seconds.
+func (e *Estimator) ETAP10() (float64, bool) {
+	if !e.hasBounds {
+		return 0.0, false
+	}
+	return e.etaP10, true
+}
+
+// ETAP90 returns the calibrated 90th-percentile (conservative) ETA bound in seconds.
+func (e *Estimator) ETAP90() (float64, bool) {
+	if !e.hasBounds {
+		return 0.0, false
+	}
+	return e.etaP90, true
+}
+
+// ETABounds returns the calibrated (p10, p90) ETA uncertainty interval in seconds.
+func (e *Estimator) ETABounds() (float64, float64, bool) {
+	if !e.hasBounds {
+		return 0.0, 0.0, false
+	}
+	return e.etaP10, e.etaP90, true
 }
 
 // EtaDuration returns the current ETA as a time.Duration, if available and within time.Duration range.
@@ -868,6 +1127,11 @@ func (e *Estimator) Snapshot() Snapshot {
 		v := e.estimatedSpeed
 		speedPtr = &v
 	}
+	var p10, p90 float64
+	if e.hasBounds {
+		p10 = e.etaP10
+		p90 = e.etaP90
+	}
 	return Snapshot{
 		Completed:      e.completed,
 		Total:          e.total,
@@ -879,12 +1143,20 @@ func (e *Estimator) Snapshot() Snapshot {
 		IsStalled:      e.isStalled,
 		IsFinished:     e.IsFinished(),
 		EtaFormatted:   e.FormatEta(),
+		ETAP10:         p10,
+		ETAP90:         p90,
+		HasBounds:      e.hasBounds,
 	}
 }
 
 // FormatEta formats the current ETA into a human-readable string (exact 1:1 parity with Python/TS/Rust/C#).
 func (e *Estimator) FormatEta() string {
 	return FormatEta(e.etaSeconds, e.hasEta)
+}
+
+// FormatETARange formats the calibrated (p10, p90) ETA interval (e.g. "1m 15s - 2m 10s").
+func (e *Estimator) FormatETARange() string {
+	return FormatETARange(e.etaP10, e.etaP90, e.hasBounds)
 }
 
 // FormatSpeed formats the current estimated speed (e.g. "42.5 MB/s"). Pass "B" for byte scaling.
@@ -952,6 +1224,19 @@ func FormatEta(seconds float64, ok bool) string {
 	b = strconv.AppendUint(b, remH, 10)
 	b = append(b, 'h')
 	return string(b)
+}
+
+// FormatETARange formats calibrated ETA bounds into a concise range string (e.g. "1m 15s - 2m 10s").
+func FormatETARange(low, high float64, valid bool) string {
+	if !valid || !isFinite(low) || !isFinite(high) {
+		return "--:--"
+	}
+	sLo := FormatEta(low, true)
+	sHi := FormatEta(high, true)
+	if sLo == sHi {
+		return sLo
+	}
+	return sLo + " - " + sHi
 }
 
 // FormatSpeed formats a speed value into a human-readable string (e.g. "42.5 MB/s").

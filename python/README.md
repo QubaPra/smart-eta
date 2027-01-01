@@ -21,14 +21,14 @@ from smart_eta import SmartETA
 
 eta = SmartETA(total=5_000_000_000, smoothness=0.0)
 eta.update(50_000_000)
-print(f"{eta.progress * 100:.1f}% | ETA: {eta.format_eta()} | {eta.format_speed()}")
+print(f"{eta.progress * 100:.1f}% | ETA: {eta.format_eta()} (range: {eta.format_eta_range()}) | {eta.format_speed()}")
 ```
 
-## Multi-factor & multi-stage estimators (v1.2+)
+## Multi-factor & multi-stage estimators (v1.3+)
 
 ### `MultiFactorETA` (file copies, backups, compression)
 
-When transfer speed depends on multiple dimensions (e.g., `[bytes, files]` or `[text_bytes, binary_bytes, media_bytes]`), `MultiFactorETA` learns per-dimension costs online in `O(K)` time with zero matrices (15.4% MdAPE vs 64.4% for 1D):
+When transfer speed depends on multiple dimensions (e.g., `[bytes, files]` or `[text_bytes, binary_bytes, media_bytes]`), `MultiFactorETA` uses a matrix-free `O(K)` 2-Streak Student-t Log-Space EKF (31.1% vs 123.9% MdAPE on 4 real devices; 12.4% vs 65.4% on 250 stress traces):
 
 ```python
 from smart_eta import MultiFactorETA

@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 
 _EPS = 1e-9
 _UNSET = object()
@@ -21,6 +21,23 @@ _floor = math.floor
 _isfinite = math.isfinite
 _log = math.log
 _sqrt = math.sqrt
+
+
+def _ou_phi(x: float) -> float:
+    if x < 1e-3:
+        return 1.0 - 0.5 * x + (x * x) / 6.0
+    if x > 40.0:
+        return 1.0 / x
+    return (1.0 - _exp(-x)) / x
+
+
+def _ou_g(x: float) -> float:
+    if x < 0.02:
+        return (2.0 / 3.0) * x - 0.5 * x * x + (7.0 / 30.0) * x * x * x
+    if x > 35.0:
+        return (2.0 * x - 3.0) / (x * x)
+    ex = _exp(-x)
+    return (2.0 * x - 3.0 + 4.0 * ex - ex * ex) / (x * x)
 
 
 @dataclass(frozen=True)
@@ -38,6 +55,8 @@ class ETASnapshot:
     is_finished: bool
     eta_formatted: str
     is_paused: bool = False
+    eta_p10: Optional[float] = None
+    eta_p90: Optional[float] = None
 
 
 class SmartETA:
@@ -107,6 +126,27 @@ class SmartETA:
         "_low_flow_t0",
         "_low_flow_v_ema",
         "_low_flow_v_var",
+        "eta_p10",
+        "eta_p90",
+        "_unc_b_dc",
+        "_unc_b_dt",
+        "_unc_mu_x",
+        "_unc_prev_xb",
+        "_unc_has_xb",
+        "_unc_sig_x2",
+        "_unc_sig_diff2",
+        "_unc_n_b",
+        "_unc_theta",
+        "_unc_q_up",
+        "_unc_q_lo",
+        "_unc_slot_s_t",
+        "_unc_slot_s_c",
+        "_unc_slot_s_v",
+        "_unc_slot_s_sig",
+        "_unc_slot_m_t",
+        "_unc_slot_m_c",
+        "_unc_slot_m_v",
+        "_unc_slot_m_sig",
     )
 
     # Empirically tuned constants (exact 1:1 parity across all 8 language ports).
@@ -129,6 +169,12 @@ class SmartETA:
     _STALL_BETA = 2.1296
     _STALL_DUTY_WEIGHT = 0.2832
     _JENSEN_BOOST = 0.0384
+    _UNC_Q_UP_INIT = 1.282 * 1.25
+    _UNC_Q_LO_INIT = 1.282 * 2.00
+    _UNC_ACI_GAMMA_S = 0.12
+    _UNC_ACI_GAMMA_M = 0.15
+    _LOMAX_P10_MULT = (1.0 - 0.10) ** (-1.0 / 2.1296) - 1.0
+    _LOMAX_P90_MULT = (1.0 - 0.90) ** (-1.0 / 2.1296) - 1.0
 
     def __init__(
         self,
@@ -226,6 +272,28 @@ class SmartETA:
         self.elapsed = 0.0
         self.estimated_speed: Optional[float] = None
         self.eta_seconds: Optional[float] = init_eta
+        self.eta_p10: Optional[float] = init_eta
+        self.eta_p90: Optional[float] = init_eta
+
+        self._unc_b_dc = 0.0
+        self._unc_b_dt = 0.0
+        self._unc_mu_x = 0.0
+        self._unc_prev_xb = 0.0
+        self._unc_has_xb = False
+        self._unc_sig_x2 = 0.12
+        self._unc_sig_diff2 = 0.015
+        self._unc_n_b = 0.0
+        self._unc_theta = 0.05
+        self._unc_q_up = self._UNC_Q_UP_INIT
+        self._unc_q_lo = self._UNC_Q_LO_INIT
+        self._unc_slot_s_t: Optional[float] = None
+        self._unc_slot_s_c = 0.0
+        self._unc_slot_s_v = 0.0
+        self._unc_slot_s_sig = 0.06
+        self._unc_slot_m_t: Optional[float] = None
+        self._unc_slot_m_c = 0.0
+        self._unc_slot_m_v = 0.0
+        self._unc_slot_m_sig = 0.06
 
     def set_total(self, total: Optional[float]) -> Optional[float]:
         """Dynamically update total work units mid-run without resetting learned speed."""
@@ -234,6 +302,8 @@ class SmartETA:
             self._base_eta = None
             self._smooth_t_end = None
             self.eta_seconds = None
+            self.eta_p10 = None
+            self.eta_p90 = None
             return None
 
         tot = float(total)
@@ -247,6 +317,8 @@ class SmartETA:
             self._base_eta = 0.0
             self._smooth_t_end = self._last_t
             self.eta_seconds = 0.0
+            self.eta_p10 = 0.0
+            self.eta_p90 = 0.0
             return 0.0
 
         if self.estimated_speed is not None and self.estimated_speed > _EPS:
@@ -256,6 +328,7 @@ class SmartETA:
                 self._base_eta = eta
                 self._smooth_t_end = self._last_t + eta
                 self.eta_seconds = eta
+                self._compute_uncertainty_bounds(eta)
                 return eta
         return self.eta_seconds
 
@@ -285,6 +358,10 @@ class SmartETA:
         self._low_flow_t0 += pause_dur
         if self._smooth_t_end is not None:
             self._smooth_t_end += pause_dur
+        if self._unc_slot_s_t is not None:
+            self._unc_slot_s_t += pause_dur
+        if self._unc_slot_m_t is not None:
+            self._unc_slot_m_t += pause_dur
         self._paused_at = None
 
     @property
@@ -352,6 +429,8 @@ class SmartETA:
             self._smooth_t_end = self._last_t
             self._base_eta = 0.0
             self.eta_seconds = 0.0
+            self.eta_p10 = 0.0
+            self.eta_p90 = 0.0
             return 0.0
 
         if t <= self._last_t:
@@ -501,6 +580,8 @@ class SmartETA:
             self._smooth_t_end = None
             self._base_eta = None
             self.eta_seconds = None
+            self.eta_p10 = None
+            self.eta_p90 = None
             return None
 
         floor_v = v_cum * 0.03
@@ -519,6 +600,8 @@ class SmartETA:
             self._base_eta = None
             self._smooth_t_end = None
             self.eta_seconds = None
+            self.eta_p10 = None
+            self.eta_p90 = None
             return None
 
         remaining = max(self.total - c, 0.0)
@@ -588,6 +671,8 @@ class SmartETA:
                 self._smooth_t_end = None
                 self._base_eta = None
                 self.eta_seconds = None
+                self.eta_p10 = None
+                self.eta_p90 = None
                 self.estimated_speed = None
                 return None
             self.estimated_speed = v_pred
@@ -597,12 +682,124 @@ class SmartETA:
             self._smooth_t_end = None
             self._base_eta = None
             self.eta_seconds = None
+            self.eta_p10 = None
+            self.eta_p90 = None
             return None
 
         eta_out = self._apply_display_smoothing(raw_eta, t, dt)
         self._base_eta = eta_out
         self.eta_seconds = eta_out
+        self._update_uncertainty(t, c, dc, dt, remaining, eta_out)
         return eta_out
+
+    def _compute_uncertainty_bounds(self, eta_val: float) -> float:
+        el = self.elapsed if self.elapsed > 0.5 else 0.5
+        h_val = eta_val if eta_val > 0.5 else 0.5
+        sig_cap = min(max(self._unc_sig_x2, 0.02), 2.0)
+        x_h = self._unc_theta * h_val
+        var_path = sig_cap * _ou_g(x_h)
+        phi_h = _ou_phi(x_h)
+        var_mean = ((1.0 - phi_h) ** 2) * (2.0 * sig_cap / (self._unc_theta * el + 1.5))
+        var_early = 0.08 * _exp(-el / 12.0)
+        sig_eta = _sqrt(max(var_path + var_mean + var_early, 0.0025))
+
+        if self._is_stalled:
+            st_d = self._stall_dur
+            st_p10 = (self._STALL_ALPHA + st_d) * self._LOMAX_P10_MULT
+            st_p90 = (self._STALL_ALPHA + st_d) * self._LOMAX_P90_MULT
+            rem_stall = (self._STALL_ALPHA + st_d) / max(self._STALL_BETA - 1.0, 0.25)
+            base_tr = max(eta_val - rem_stall, 0.0)
+            self.eta_p10 = base_tr * _exp(-self._unc_q_lo * sig_eta) + st_p10
+            self.eta_p90 = base_tr * _exp(self._unc_q_up * sig_eta) + st_p90
+        else:
+            self.eta_p10 = eta_val * _exp(-self._unc_q_lo * sig_eta)
+            self.eta_p90 = min(eta_val * _exp(self._unc_q_up * sig_eta), 5.0 * eta_val + 60.0)
+        return sig_eta
+
+    def _update_uncertainty(
+        self, t: float, c: float, dc: float, dt: float, remaining: float, eta_out: float
+    ) -> None:
+        if dt > 0.0 and dc > 0.0 and not self._is_stalled:
+            self._unc_b_dc += dc
+            self._unc_b_dt += dt
+            if self._unc_b_dt >= 1.0:
+                vb = self._unc_b_dc / self._unc_b_dt
+                xb = _log(vb if vb > _EPS else _EPS)
+                a_mu = 1.0 - _exp(-self._unc_b_dt / 60.0)
+                if not self._unc_has_xb:
+                    self._unc_mu_x = xb
+                    self._unc_has_xb = True
+                else:
+                    dx = xb - self._unc_mu_x
+                    self._unc_mu_x += a_mu * dx
+                    self._unc_sig_x2 = (1.0 - a_mu) * self._unc_sig_x2 + a_mu * min(dx * dx, 4.0)
+                    ddx = xb - self._unc_prev_xb
+                    self._unc_sig_diff2 = (1.0 - a_mu) * self._unc_sig_diff2 + a_mu * min(
+                        (ddx * ddx) / self._unc_b_dt, 6.0
+                    )
+                    self._unc_n_b += 1.0
+                    th_raw = self._unc_sig_diff2 / (2.0 * max(self._unc_sig_x2, 0.02))
+                    self._unc_theta = max(
+                        0.004, min(0.80, (self._unc_n_b * th_raw + 8.0 * 0.05) / (self._unc_n_b + 8.0))
+                    )
+                self._unc_prev_xb = xb
+                self._unc_b_dc = 0.0
+                self._unc_b_dt = 0.0
+
+        sig_eta = self._compute_uncertainty_bounds(eta_out)
+        v_pred = max(remaining / max(eta_out, 1e-6), _EPS)
+        sig_slot = sig_eta if sig_eta > 0.06 else 0.06
+
+        # 2-slot O(1) Adaptive Conformal Inference (3s & 15s)
+        if self._unc_slot_s_t is None:
+            self._unc_slot_s_t = t
+            self._unc_slot_s_c = c
+            self._unc_slot_s_v = v_pred
+            self._unc_slot_s_sig = sig_slot
+        elif t - self._unc_slot_s_t >= 3.0:
+            v_real = (c - self._unc_slot_s_c) / (t - self._unc_slot_s_t)
+            if v_real > _EPS:
+                z_s = _log(self._unc_slot_s_v / v_real) / self._unc_slot_s_sig
+                self._unc_q_up = max(
+                    0.70, min(3.8, self._unc_q_up + self._UNC_ACI_GAMMA_S * ((1.0 if z_s > self._unc_q_up else 0.0) - 0.10))
+                )
+                self._unc_q_lo = max(
+                    0.70, min(3.8, self._unc_q_lo + self._UNC_ACI_GAMMA_S * ((1.0 if (-z_s) > self._unc_q_lo else 0.0) - 0.10))
+                )
+            self._unc_slot_s_t = t
+            self._unc_slot_s_c = c
+            self._unc_slot_s_v = v_pred
+            self._unc_slot_s_sig = sig_slot
+
+        if self._unc_slot_m_t is None:
+            self._unc_slot_m_t = t
+            self._unc_slot_m_c = c
+            self._unc_slot_m_v = v_pred
+            self._unc_slot_m_sig = sig_slot
+        elif t - self._unc_slot_m_t >= 15.0:
+            v_real = (c - self._unc_slot_m_c) / (t - self._unc_slot_m_t)
+            if v_real > _EPS:
+                z_m = _log(self._unc_slot_m_v / v_real) / self._unc_slot_m_sig
+                self._unc_q_up = max(
+                    0.70, min(3.8, self._unc_q_up + self._UNC_ACI_GAMMA_M * ((1.0 if z_m > self._unc_q_up else 0.0) - 0.10))
+                )
+                self._unc_q_lo = max(
+                    0.70, min(3.8, self._unc_q_lo + self._UNC_ACI_GAMMA_M * ((1.0 if (-z_m) > self._unc_q_lo else 0.0) - 0.10))
+                )
+            self._unc_slot_m_t = t
+            self._unc_slot_m_c = c
+            self._unc_slot_m_v = v_pred
+            self._unc_slot_m_sig = sig_slot
+
+    def eta_bounds(self) -> Optional[Tuple[float, float]]:
+        """Return calibrated (eta_p10, eta_p90) uncertainty interval in seconds, or None."""
+        if self.eta_p10 is None or self.eta_p90 is None:
+            return None
+        return (self.eta_p10, self.eta_p90)
+
+    def format_eta_range(self) -> str:
+        """Format calibrated (eta_p10, eta_p90) interval (e.g. ``1m 15s - 2m 10s``)."""
+        return format_eta_range(self.eta_p10, self.eta_p90)
 
     def advance(self, delta: float, timestamp: Optional[float] = None) -> Optional[float]:
         """Increment completed units by ``delta`` and return estimated remaining seconds."""
@@ -654,6 +851,8 @@ class SmartETA:
             is_finished=self.is_finished,
             eta_formatted=format_eta(eta),
             is_paused=self.is_paused,
+            eta_p10=self.eta_p10,
+            eta_p90=self.eta_p90,
         )
 
     def format_eta(self, seconds: Optional[float] = _UNSET) -> str:  # type: ignore[assignment]
@@ -688,6 +887,17 @@ def format_eta(seconds: Optional[float]) -> str:
         return f"{hrs}h {rem_m:02d}m"
     days, rem_h = divmod(hrs, 24)
     return f"{days}d {rem_h:02d}h"
+
+
+def format_eta_range(low: Optional[float], high: Optional[float]) -> str:
+    """Format calibrated ETA bounds into a concise range string (e.g. ``1m 15s - 2m 10s``)."""
+    if low is None or high is None or not _isfinite(low) or not _isfinite(high):
+        return "--:--"
+    s_lo = format_eta(low)
+    s_hi = format_eta(high)
+    if s_lo == s_hi:
+        return s_lo
+    return f"{s_lo} - {s_hi}"
 
 
 def format_speed(speed: Optional[float], unit: str = "B") -> str:
